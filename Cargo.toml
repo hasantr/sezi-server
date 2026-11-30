@@ -95,3 +95,9 @@ opt-level = "s"
 lto = true
 strip = true
 codegen-units = 1
+
+# wasm-streams with a `Drop` that cannot throw (vendor/wasm-streams/SEZI_PATCHES.md): the relay
+# logged "Disallowed operation called within global scope" ~700 times a day on ZH from a reader's
+# lock released outside a request.
+[patch.crates-io]
+wasm-streams = { path = "vendor/wasm-streams" }
