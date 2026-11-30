@@ -4,6 +4,7 @@ use worker::*;
 
 mod admin;
 mod auth;
+mod body_read;
 mod bots;
 mod cf_analytics;
 mod contact_grant;

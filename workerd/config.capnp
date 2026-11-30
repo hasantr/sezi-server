@@ -11,8 +11,8 @@ const config :Workerd.Config = ( services = [
             esModule = embed "modules/core_user_sezi-server--__mf_do_wrapper.js" ),
           ( name = "shim.js",
             esModule = embed "modules/core_user_sezi-server--shim.js" ),
-          ( name = "c1d570da577835de0e9d52749d5de02a082235aa-index_bg.wasm",
-            wasm = embed "modules/core_user_sezi-server--c1d570da577835de0e9d52749d5de02a082235aa-index_bg.wasm" ) ],
+          ( name = "8289608a2f16fb89e388c8e4bc8d584cda4c7e82-index_bg.wasm",
+            wasm = embed "modules/core_user_sezi-server--8289608a2f16fb89e388c8e4bc8d584cda4c7e82-index_bg.wasm" ) ],
         compatibilityDate = "2026-10-23",
         compatibilityFlags = ["nodejs_compat"],
         bindings = [

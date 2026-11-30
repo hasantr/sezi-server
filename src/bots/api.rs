@@ -209,18 +209,20 @@ async fn read_body(req: &mut Request) -> Result<std::result::Result<serde_json::
 /// JSON below 500 (`api_input::is_program_answer`), with its `Retry-After`; anything else —
 /// the inbox threw, was purged under the call, answered plain text — is `bot/inbox-unavailable`.
 pub(crate) async fn inbox_answer(resp: Result<Response>) -> Result<Response> {
-    let Ok(mut resp) = resp else {
+    let Ok(resp) = resp else {
         return bot_err(502, "inbox-unavailable");
     };
     let status = resp.status_code();
-    let body = resp.bytes().await.unwrap_or_default();
+    let retry_after = resp.headers().get("retry-after")?;
+    // Read without a stream reader (`body_read.rs`): this is the read that ends a long poll.
+    let body = crate::body_read::body_bytes(resp).await.unwrap_or_default();
     if !input::is_program_answer(status, &body) {
         return bot_err(502, "inbox-unavailable");
     }
     // A fresh response: one that came out of `fetch` has immutable headers (`respond::passthrough`).
     let mut out = Response::from_bytes(body)?.with_status(status);
     out.headers_mut().set("content-type", "application/json")?;
-    if let Some(wait) = resp.headers().get("retry-after")? {
+    if let Some(wait) = retry_after {
         out.headers_mut().set("Retry-After", &wait)?;
     }
     Ok(out)
@@ -242,11 +244,11 @@ async fn get_updates(env: &Env, bot: &BotAuth, body: &serde_json::Value) -> Resu
 async fn get_file(env: &Env, bot: &BotAuth, file_id: &str) -> Result<Response> {
     let call = serde_json::json!({ "file_id": file_id });
     let resp = super::bot_inbox(env, &bot.bot_id, Method::Post, "/bot/file", Some(call.to_string())).await;
-    let mut resp = match resp {
+    let resp = match resp {
         Ok(r) if r.status_code() == 200 => r,
         other => return inbox_answer(other).await,
     };
-    let bytes = resp.bytes().await?;
+    let bytes = crate::body_read::body_bytes(resp).await?;
     // A fresh response: one that came out of `fetch` has immutable headers.
     let mut out = Response::from_bytes(bytes)?;
     let h = out.headers_mut();

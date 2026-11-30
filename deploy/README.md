@@ -223,19 +223,6 @@ sudo systemctl enable --now sezi-backup.timer
 # By hand: sudo systemctl start sezi-backup.service ; ls /var/lib/sezi/backups
 ```
 
-**A second copy on another disk.** The backups sit on the same disk as the state they copy. If the
-box has a second disk, add a drop-in and every nightly run also mirrors the backups there (after
-the relay is back up — no extra downtime; skipped, with a warning, when that disk is not mounted):
-
-```bash
-sudo systemctl edit sezi-backup.service     # then add:
-#   [Service]
-#   Environment=SEZI_BACKUP_MIRROR=/mnt/backup/sezi-backups
-#   Environment=SEZI_BACKUP_MIRROR_MOUNT=/mnt/backup
-sudo SEZI_BACKUP_MIRROR=/mnt/backup/sezi-backups SEZI_BACKUP_MIRROR_MOUNT=/mnt/backup \
-  bash /opt/sezi-server/deploy/backup.sh --mirror-only   # the first copy, relay untouched
-```
-
 **Restore:** `sudo systemctl stop sezi-relay && sudo rsync -a --delete \
 /var/lib/sezi/backups/state-<stamp>/ /var/lib/sezi/state/ && sudo systemctl start sezi-relay`
 
