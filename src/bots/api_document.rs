@@ -68,6 +68,14 @@ pub(crate) async fn send_document(
     let (mut manifest, ciphertext) = sezi_file::encrypt_in_memory(&bytes, &name, &mime)
         .map_err(|e| Error::RustError(format!("encrypt: {e}")))?;
     drop(bytes);
+    // The same two caps a member's upload meets (`media/handlers.rs`): the server's and the
+    // per-account one, here the bot's own account. Checked on the ciphertext's size, which is what
+    // the store keeps and the counters count. A 4xx, as every answer that is the program's to
+    // act on (`api_input::is_program_answer`): a 5xx reads as the relay failing, and a client
+    // retrying it would only meet the same full store.
+    if crate::quota::check_upload(db, &bot.bot_id, ciphertext.len() as i64).await.is_some() {
+        return bot_err(413, "quota-exceeded");
+    }
     let media_id = match crate::media::store_blob::store_media_blob(
         env,
         db,
@@ -86,8 +94,7 @@ pub(crate) async fn send_document(
     let method = if for_app { "sendAppFile" } else { "sendDocument" };
     let call = serde_json::json!({ "method": method, "to": to, "manifest": manifest });
     let resp = super::bot_inbox(env, &bot.bot_id, Method::Post, "/bot/api", Some(call.to_string())).await;
-    let sent = matches!(&resp, Ok(r) if r.status_code() == 200);
-    if !sent {
+    if blob_is_unused(for_app, &resp) {
         // Nothing was sent: the blob goes again. Best effort; expiry sweeps what this misses.
         if let Ok(stmt) = db
             .prepare("DELETE FROM media_objects WHERE blob_id = ? RETURNING size_bytes, store_id")
@@ -107,9 +114,49 @@ pub(crate) async fn send_document(
     inbox_answer(resp).await
 }
 
+/// Whether the inbox's answer proves the blob will never be read, so it may go at once.
+///
+/// Only an ANSWER of refusal proves that (`403 reply-only`, `409 no-devices`, `429` the send
+/// limit, `400`): the inbox said no before it queued anything. A connection that dropped, a
+/// timeout or a `5xx` says nothing of whether the message was queued — the inbox may have sealed
+/// it to the member's devices and only the reply was lost — and deleting then leaves a delivered
+/// message whose attachment cannot be downloaded. Those keep the blob to its retention window
+/// (`media_objects.expires_at`), where the sweep removes it.
+///
+/// `sendAppFile` sends nothing to anyone: the manifest only comes back to the program, so a call
+/// that did not answer `200` has no reader for the blob either way.
+fn blob_is_unused(for_app: bool, resp: &Result<Response>) -> bool {
+    answer_frees_blob(for_app, resp.as_ref().ok().map(|r| r.status_code()))
+}
+
+/// [`blob_is_unused`] over the answer's status alone; `None` = no answer came back.
+fn answer_frees_blob(for_app: bool, status: Option<u16>) -> bool {
+    match status {
+        Some(status) => status != 200 && (for_app || (400..500).contains(&status)),
+        None => for_app,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::answer_frees_blob;
     use crate::bots::api_input::{document_mime_ok, document_name_ok};
+
+    #[test]
+    fn a_blob_goes_only_when_the_inbox_refused() {
+        // sendDocument: a refusal frees it; a success keeps it; an unknown outcome keeps it.
+        for refused in [400, 403, 409, 429] {
+            assert!(answer_frees_blob(false, Some(refused)), "{refused}");
+        }
+        assert!(!answer_frees_blob(false, Some(200)));
+        assert!(!answer_frees_blob(false, Some(500)));
+        assert!(!answer_frees_blob(false, Some(502)));
+        assert!(!answer_frees_blob(false, None), "the reply was lost: the message may be queued");
+        // sendAppFile: nothing was sent, so any answer that is not a success frees it.
+        assert!(answer_frees_blob(true, Some(500)));
+        assert!(answer_frees_blob(true, None));
+        assert!(!answer_frees_blob(true, Some(200)));
+    }
 
     #[test]
     fn names_and_types_are_held_to_their_shape() {

@@ -543,6 +543,8 @@ pub async fn verify(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
         crate::realtime::nudge_contact_update_best_effort(&ctx.env, inviter).await;
         crate::realtime::nudge_contact_update_best_effort(&ctx.env, &user_id).await;
     }
+    // A new member: the people looking at the member directory see them without a restart.
+    crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
 
     Response::from_json(&serde_json::json!({
         "user_id": user_id,

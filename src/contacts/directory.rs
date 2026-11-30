@@ -270,6 +270,7 @@ pub async fn set_visibility(mut req: Request, ctx: RouteContext<()>) -> Result<R
     let Some(row) = row else {
         return json_err(503, "directory_update_failed");
     };
+    crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
     Response::from_json(&serde_json::json!({
         "visibility": row.directory_visibility,
         "profile_revision": row.profile_revision,

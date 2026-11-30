@@ -124,6 +124,7 @@ pub async fn update(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     .await?;
 
     crate::realtime::nudge_grant_counterparts_best_effort(&ctx.env, &auth.user_id).await;
+    crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
     me_response(&ctx.env, &auth.user_id).await
 }
 

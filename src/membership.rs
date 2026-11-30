@@ -580,6 +580,8 @@ pub(crate) async fn finish_removal(env: &Env, user_id: &str, outcome: &RemovalOu
             );
         }
     }
+    // Someone left or was removed: the member directory of the people looking loses them now.
+    crate::realtime::nudge_directory_change_best_effort(env).await;
 }
 
 /// POST /auth/leave — an owner must transfer ownership first.

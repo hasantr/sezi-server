@@ -103,6 +103,17 @@ pub(crate) async fn nudge_contact_update_best_effort(env: &Env, user_id: &str) {
     }
 }
 
+/// The member directory moved — someone joined or left, changed their visibility, name or role,
+/// or the owner changed the policy: tell the people most likely to be looking, so their apps
+/// pull `/directory/changes` now instead of at their next reconnect. The same content-free
+/// `contact_update` frame (every app already pulls on it; a new frame would reach only new
+/// apps), to the house limit of recently seen people (`bots::provision::nudge_humans`) — a
+/// request has a subrequest budget, and the revision pull is what is authoritative.
+pub(crate) async fn nudge_directory_change_best_effort(env: &Env) {
+    let Ok(db) = env.d1("DB") else { return };
+    crate::bots::provision::nudge_humans(env, &db).await;
+}
+
 /// Wakes an account's active contact-grant counterparties so they pull the new profile
 /// and device-list material. The grant list is derived from D1; the frame itself
 /// carries no data.

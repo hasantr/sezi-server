@@ -255,6 +255,9 @@ pub async fn update_settings(mut req: Request, ctx: RouteContext<()>) -> Result<
         );
     }
     db.batch(stmts).await?;
+    if directory_policy_changed {
+        crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
+    }
 
     Response::from_json(&serde_json::json!({
         "name": new_name,
@@ -433,6 +436,7 @@ pub async fn set_role(mut req: Request, ctx: RouteContext<()>) -> Result<Respons
         ])?,
     ])
     .await?;
+    crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
     Response::from_json(&serde_json::json!({
         "user_id": body.user_id,
         "role": body.role,
@@ -615,6 +619,7 @@ pub async fn transfer_ownership(mut req: Request, ctx: RouteContext<()>) -> Resu
         ])?,
     ])
     .await?;
+    crate::realtime::nudge_directory_change_best_effort(&ctx.env).await;
     Response::from_json(&serde_json::json!({
         "ok": true,
         "new_owner": body.user_id,
