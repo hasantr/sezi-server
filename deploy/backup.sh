@@ -18,6 +18,35 @@ BACKUP_ROOT="${SEZI_BACKUP_DIR:-/var/lib/sezi/backups}"
 KEEP="${SEZI_BACKUP_KEEP:-14}"          # kaç yedek saklanacak (gün ~= adet)
 SERVICE="${SEZI_SERVICE:-sezi-relay}"
 
+# A second copy on ANOTHER disk (optional). The backups above sit on the same disk as the state
+# they copy, so a dead disk takes both. With SEZI_BACKUP_MIRROR set to a directory on another
+# disk, every run ends by making that directory an exact copy of BACKUP_ROOT — after the relay is
+# back up, so it adds no downtime. It runs only when SEZI_BACKUP_MIRROR_MOUNT (the other disk's
+# mount point) really is a mount: an unplugged disk must not turn into a second copy on this one.
+# A failed mirror is said loudly and never fails the backup that was just taken.
+MIRROR="${SEZI_BACKUP_MIRROR:-}"
+MIRROR_MOUNT="${SEZI_BACKUP_MIRROR_MOUNT:-}"
+
+mirror_backups() {
+	[ -n "$MIRROR" ] || return 0
+	if [ -z "$MIRROR_MOUNT" ] || ! mountpoint -q "$MIRROR_MOUNT"; then
+		echo "[sezi-backup] WARNING: mirror skipped — '$MIRROR_MOUNT' is not a mounted disk" >&2
+		return 0
+	fi
+	echo "[sezi-backup] mirror → $MIRROR"
+	if mkdir -p "$MIRROR" && chmod 700 "$MIRROR" && rsync -a --delete "$BACKUP_ROOT/" "$MIRROR/"; then
+		echo "[sezi-backup] mirror OK ($(du -sh "$MIRROR" 2>/dev/null | cut -f1))"
+	else
+		echo "[sezi-backup] WARNING: mirror to $MIRROR FAILED; the backup itself is fine" >&2
+	fi
+}
+
+# `backup.sh --mirror-only`: copy what is already there, without stopping the relay.
+if [ "${1:-}" = "--mirror-only" ]; then
+	mirror_backups
+	exit 0
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DEST="$BACKUP_ROOT/state-$STAMP"
 
@@ -49,3 +78,5 @@ ls -1d "$BACKUP_ROOT"/state-* 2>/dev/null | sort -r | tail -n +"$((KEEP + 1))" |
 done
 
 echo "[sezi-backup] TAMAM → $DEST"
+
+mirror_backups
