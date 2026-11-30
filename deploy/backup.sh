@@ -34,7 +34,8 @@ mirror_backups() {
 		return 0
 	fi
 	echo "[sezi-backup] mirror → $MIRROR"
-	if mkdir -p "$MIRROR" && chmod 700 "$MIRROR" && rsync -a --delete "$BACKUP_ROOT/" "$MIRROR/"; then
+	# `rsync -a` copies BACKUP_ROOT's own mode onto the mirror, so it is closed afterwards.
+	if mkdir -p "$MIRROR" && rsync -a --delete "$BACKUP_ROOT/" "$MIRROR/" && chmod 700 "$MIRROR"; then
 		echo "[sezi-backup] mirror OK ($(du -sh "$MIRROR" 2>/dev/null | cut -f1))"
 	else
 		echo "[sezi-backup] WARNING: mirror to $MIRROR FAILED; the backup itself is fine" >&2
