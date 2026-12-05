@@ -61,6 +61,21 @@ pub(crate) fn claim_authorized(req: &Request, env: &Env) -> bool {
     claim_permitted(configured_secret(env).as_deref(), submitted.as_deref())
 }
 
+/// Is this request a GUESS at the claim secret — one that must be paid for from its address's door
+/// budget (`door_bucket`, the same buckets a refused redeem pays from) before it is compared?
+/// Only a non-empty header sent to a relay that has a secret: without a header nothing is guessed,
+/// and without a secret nothing can be. Until 2026-12-05 every guess was free apart from the KV
+/// brake, which fails open, so a server claimable only by its installer could be claimed by
+/// anyone patient enough to guess a short secret.
+pub(crate) fn is_claim_guess(req: &Request, env: &Env) -> bool {
+    let submitted = req.headers().get(CLAIM_HEADER).ok().flatten();
+    claim_guess(configured_secret(env).as_deref(), submitted.as_deref())
+}
+
+fn claim_guess(expected: Option<&str>, submitted: Option<&str>) -> bool {
+    expected.is_some() && submitted.is_some_and(|s| !s.trim().is_empty())
+}
+
 /// The decision itself, pure so it is tested: no secret configured → anyone (today's behaviour);
 /// a secret configured → only a header that matches it, compared in constant time.
 fn claim_permitted(expected: Option<&str>, submitted: Option<&str>) -> bool {
@@ -74,7 +89,33 @@ fn claim_permitted(expected: Option<&str>, submitted: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::claim_permitted;
+    use super::{claim_guess, claim_permitted};
+
+    /// A guess is paid for only when there is something to guess and something was guessed.
+    #[test]
+    fn only_a_header_sent_to_a_relay_with_a_secret_is_a_guess() {
+        assert!(claim_guess(Some("s"), Some("wrong")));
+        assert!(claim_guess(Some("s"), Some("s")), "reserved first, refunded once it matched");
+        assert!(!claim_guess(Some("s"), None), "no header: the closed gate, nothing guessed");
+        assert!(!claim_guess(Some("s"), Some("  ")));
+        assert!(!claim_guess(None, Some("anything")), "no secret: nothing to guess");
+    }
+
+    /// The guess is reserved from the door's D1 buckets (keyed by `door_address`, so an IPv6 /64
+    /// and /48 share one budget) BEFORE the comparison, and given back only when it matched.
+    #[test]
+    fn bootstrap_pays_for_a_guess_before_comparing_and_refunds_only_a_match() {
+        let src = include_str!("bootstrap.rs");
+        let body = &src[src.find("pub async fn bootstrap(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let guess = body.find("is_claim_guess(").expect("the guess test");
+        let reserve = body.find("door_bucket::reserve_door(").expect("the reservation");
+        let compare = body.find("claim_authorized(").expect("the comparison");
+        let refund = body.find("door_bucket::refund_door(").expect("the refund");
+        assert!(guess < reserve && reserve < compare && compare < refund);
+        let refusal = &body[compare..refund];
+        assert!(refusal.contains("bootstrap_complete"), "a wrong guess keeps its miss and gets the closed gate");
+    }
 
     /// "Deploy to Cloudflare" asks for every name in the template's `.dev.vars.example` (audit
     /// 2026-11-03 finding #6). The claim key must be one, uncommented; and nothing else may be

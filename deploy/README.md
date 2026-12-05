@@ -115,10 +115,20 @@ sudo bash /opt/sezi-server/deploy/install-updater.sh   # update from the app, §
 **Settings** (all optional) go in `/opt/sezi-server/.dev.vars` as `KEY=value` lines, owned by
 `sezi` and `chmod 600`; the unit reads them as its environment. The names the relay accepts:
 `SEZI_CLAIM_SECRET`, `SEZI_TRUSTED_PROXY_HEADER`, `SEZI_WEB_ORIGINS`, `TURN_KEY_ID`,
-`TURN_API_TOKEN`, `TURN_MONTHLY_CAP`, `TURN_USER_MONTHLY_CAP`, `FCM_PROJECT_ID`,
-`FCM_SERVICE_ACCOUNT`, `PUSH_RELAY_URL`, `RESET_PASSWORD`, and `SEZI_UPDATER_TOKEN` (written by
-`install-updater.sh`, § 7). Nothing else is read from the
-environment — the signing key is generated on first start and kept in the database.
+`TURN_API_TOKEN`, `TURN_MODE`, `TURN_OWN_URLS`, `TURN_OWN_SECRET`, `TURN_MONTHLY_CAP`,
+`TURN_USER_MONTHLY_CAP`, `FCM_PROJECT_ID`, `FCM_SERVICE_ACCOUNT`, `PUSH_RELAY_URL`,
+`RESET_PASSWORD`, and `SEZI_UPDATER_TOKEN` (written by `install-updater.sh`, § 7). Nothing else is
+read from the environment — the signing key is generated on first start and kept in the database.
+
+**Calls across networks on this box (optional).** `sudo bash /opt/sezi-server/deploy/install-turn.sh
+turn.example.com` installs coturn from the distribution, writes a hardened `/etc/turnserver.conf`
+(shared-secret credentials only, no relaying to private or loopback addresses, per-user and total
+quotas, a bandwidth cap per session) and puts `TURN_MODE=own`, `TURN_OWN_URLS` and
+`TURN_OWN_SECRET` into `.dev.vars`; the relay then signs each member's TURN credential itself, with
+no Cloudflare account. It needs UDP and TCP 3478, TCP 5349 (TLS, when a certificate is given) and
+the UDP relay range 49160–49999 open in the provider's firewall. `--print` writes nothing to the
+relay and prints the two values to paste in the app instead (Server › Calls › my own TURN server),
+which is also the way when coturn runs on another box than the relay.
 
 ---
 

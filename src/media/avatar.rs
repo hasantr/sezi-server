@@ -18,7 +18,7 @@ use crate::auth::middleware::require_active_auth;
 use crate::d1util::{d1_int, d1_text};
 use crate::ratelimit::check_rate_limit_env;
 use crate::respond::json_err;
-use crate::storage::{StorageClass, StorageRouter};
+use crate::storage::StorageRouter;
 use crate::utils::now_secs;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -114,6 +114,24 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
         return json_err(400, "avatar_empty");
     }
     let size = bytes.len() as i64;
+    let db = ctx.env.d1("DB")?;
+
+    // Single slot: read the current avatar object (so the old one can be orphaned below, and so
+    // the ledger is asked only for what this upload ADDS to the slot).
+    let existing: Option<ExistingAvatar> = db
+        .prepare(SELECT_EXISTING_AVATAR_SQL)
+        .bind(&[d1_text(&user_id)])?
+        .first(None)
+        .await?;
+    // The member's ledger (`ledger.rs`, class `other`). The slot bounds itself (one object of
+    // ≤ 400 KB, ten a day), so the pre-check is the whole check here; fail-open like the rest.
+    let door = crate::ledger::Door::Avatar;
+    let added = size.saturating_sub(existing.as_ref().map_or(0, |e| e.size_bytes));
+    if added > 0 {
+        if let Some(refused) = crate::quota::check_upload(&db, &user_id, door.class(), added).await {
+            return refused.response();
+        }
+    }
 
     // New object id: an unguessable UUID, i.e. an opaque capability carried over E2E. The key
     // is avatar/{user}/{object_id}; the content-type is opaque because the content is
@@ -127,7 +145,7 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     // the blob really exists — consistent by construction.
     let store_id = match router
         .put_new(
-            StorageClass::Media,
+            crate::ledger::Charge::Member(door),
             &key,
             bytes,
             "application/octet-stream",
@@ -138,18 +156,11 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
         Err(e) => return crate::storage::placement_err_response(e),
     };
 
-    let db = ctx.env.d1("DB")?;
     let now = now_secs() as i64;
 
-    // Single slot: read the current avatar object (so the old one can be orphaned), then point
-    // at the new ref. The upsert on the user_id PK guarantees exactly one row. The old blob is
-    // orphaned only AFTER the upsert succeeds — the pointer moves to the new blob first. The
+    // Point at the new ref. The upsert on the user_id PK guarantees exactly one row. The old blob
+    // is orphaned only AFTER the upsert succeeds — the pointer moves to the new blob first. The
     // reverse order would delete a live avatar whenever the upsert failed.
-    let existing: Option<ExistingAvatar> = db
-        .prepare(SELECT_EXISTING_AVATAR_SQL)
-        .bind(&[d1_text(&user_id)])?
-        .first(None)
-        .await?;
     db.prepare(UPSERT_AVATAR_SQL)
         .bind(&[
             d1_text(&user_id),

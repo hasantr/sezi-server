@@ -104,11 +104,22 @@ pub async fn capabilities(_req: Request, ctx: RouteContext<()>) -> Result<Respon
     // force, so each member's app holds its records to them and can warn at 80 %. Additive: an
     // app from before ignores the block and keeps its built-in figures.
     body["plugin_limits"] = crate::plugin_limits::read(&db).await.announced();
+    // The storage ceiling every member is held to (`quota::effective_user_cap`: the owner's
+    // per-member cap, else the compiled default), in bytes, every class of the storage ledger
+    // together (`ledger.rs`), and the apps part of it. A member the owner gave a ceiling of their
+    // own reads theirs from `GET /storage/me`. Additive: an app from before ignores it.
+    let (member_bytes, member_apps_bytes) = member_storage_ceilings(&db).await;
+    body["storage"] =
+        serde_json::json!({ "member_bytes": member_bytes, "member_apps_bytes": member_apps_bytes });
     // The owner's plugin policy mode (`plugin_allowlist.rs`, Wave C3): `open` or `allowlist`, so an
     // app knows before it reads `/plugin-policy` whether third-party apps need approval here.
     // Additive: an app from before ignores it, and an app that finds no block reads `open`.
     body["plugin_policy"] =
         serde_json::json!({ "mode": crate::plugin_allowlist::read_mode(&db).await.as_str() });
+    // The owner's word on AI over this server's content (`ai_policy.rs`): `allowed` or
+    // `forbidden`. The relay cannot enforce it — a member's app talks to their AI provider
+    // directly — so this is what a stock app keeps. Additive: an app from before ignores it.
+    body["ai_policy"] = serde_json::Value::String(crate::ai_policy::read(&db).await.to_string());
     // The bot program API this relay serves (`bots/api_answer.rs`, tools/bots/API_V1.md): its
     // major version, path and features, before a program holds a key. Additive: nothing read
     // it before.
@@ -138,6 +149,31 @@ pub async fn capabilities(_req: Request, ctx: RouteContext<()>) -> Result<Respon
         b.extend(r);
     }
     Response::from_json(&body)
+}
+
+/// The member's storage ceiling in force and its apps part. A read that fails announces the
+/// defaults — the figures the upload checks fall back to only by failing open, which an app is not
+/// told about.
+async fn member_storage_ceilings(db: &D1Database) -> (i64, i64) {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        max_user_storage_bytes: Option<i64>,
+        max_member_apps_bytes: Option<i64>,
+    }
+    let row = db
+        .prepare(
+            "SELECT max_user_storage_bytes, max_member_apps_bytes FROM server_settings WHERE id = 1 LIMIT 1",
+        )
+        .first::<Row>(None)
+        .await
+        .ok()
+        .flatten();
+    let member = crate::quota::effective_user_cap(row.as_ref().and_then(|r| r.max_user_storage_bytes));
+    let apps = row
+        .and_then(|r| r.max_member_apps_bytes)
+        .unwrap_or(crate::ledger::DEFAULT_MEMBER_APPS_BYTES)
+        .min(member);
+    (member, apps)
 }
 
 /// The announcement's body — everything except the release facts merged in by the caller.
@@ -263,6 +299,10 @@ fn capabilities_body(
             // library parts — so it is there exactly when the library is. An app finds none on an
             // older relay and says the server has no Drive yet.
             "drive": media_ok,
+            // A member's chat with themselves: it lives in their personal room (`drive.rs`), which
+            // is made with or without a store. An app finds none on an older relay and offers the
+            // chat only where that relay has Drive.
+            "own_chat": true,
             // Scheduled messages held here and released at their time (`messages/scheduled.rs`):
             // in the sender's inbox Durable Object, no store needed. An app finds none on an older
             // relay and does not offer it.

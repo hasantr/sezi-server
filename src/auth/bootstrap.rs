@@ -41,14 +41,30 @@ pub async fn bootstrap(req: Request, ctx: RouteContext<()>) -> Result<Response> 
         return rate_limited(retry_after_s);
     }
 
+    // A claim header sent to a relay with a secret is a GUESS until it matches: it is paid for
+    // from the address's door budget in D1 (`door_bucket`, the buckets a refused redeem pays from,
+    // keyed by the door address so an IPv6 host's /64 and /48 share one) BEFORE it is compared,
+    // and given back only when it matched. That budget fails closed; the KV brake above does not.
+    let guess = if crate::auth::claim::is_claim_guess(&req, &ctx.env) {
+        // The door's own counter only: nothing of the server is read before the comparison.
+        let door = ctx.env.d1("DB")?;
+        match crate::door_bucket::reserve_door(&door, &ip, now_secs() as i64).await {
+            Ok(taken) => taken,
+            Err(retry_after_s) => return rate_limited(retry_after_s),
+        }
+    } else {
+        Vec::new()
+    };
+
     // The claim secret, when the relay has one, before any read: a caller without it learns
     // nothing from this endpoint that an owned server would not also say. The refusal is the
-    // closed gate's own answer on purpose (`auth::claim` says why).
+    // closed gate's own answer on purpose (`auth::claim` says why). A wrong guess keeps its miss.
     if !crate::auth::claim::claim_authorized(&req, &ctx.env) {
         return json_err(410, "bootstrap_complete");
     }
 
     let db = ctx.env.d1("DB")?;
+    crate::door_bucket::refund_door(&db, &guess).await;
 
     // Does an owner already exist? → the gate is closed. EXCEPTION (self-heal): if the owner is a
     // "GHOST" — registration died halfway, the user row written but token signing blew up, so no

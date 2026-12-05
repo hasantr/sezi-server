@@ -22,7 +22,8 @@ use crate::app_catalog_flow::{self as flow, CatalogBlobs, CatalogRows, Outcome};
 use crate::auth::middleware::{require_active_auth, require_owner};
 use crate::d1util::{d1_int, d1_text};
 use crate::respond::json_err;
-use crate::storage::{PlacementError, StorageClass, StorageRouter};
+use crate::ledger::{Charge, ServerOwn};
+use crate::storage::{PlacementError, StorageRouter};
 use worker::*;
 
 /// The media store as the catalog's port.
@@ -32,7 +33,7 @@ impl CatalogBlobs for RouterBlobs {
     type PutErr = PlacementError;
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> std::result::Result<String, PlacementError> {
-        self.0.put_new(StorageClass::PluginCode, key, bytes, "application/x-tar").await
+        self.0.put_new(Charge::Server(ServerOwn::AppCatalog), key, bytes, "application/x-tar").await
     }
 
     async fn get(&self, store_id: &str, key: &str) -> std::result::Result<Option<Vec<u8>>, ()> {

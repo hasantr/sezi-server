@@ -459,6 +459,23 @@ pub async fn append(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     {
         return json_err(400, "bad_size");
     }
+    // The member's ledger (`ledger.rs`, class `apps`): the log is kept for as long as the room
+    // lives, and any member may open rooms, so the per-room budget the DO holds is not a bound on
+    // the member. Asked before the entry is forwarded; fail-open, the DO's own budget still holds.
+    let cost = budget::entry_bytes(&budget::EntryFields {
+        ciphertext_b64: entry.ciphertext_b64.as_deref(),
+        nonce_b64: entry.nonce_b64.as_deref(),
+        blob_id: entry.blob_id.as_deref(),
+        blob_hash: entry.blob_hash.as_deref(),
+        aad_hash: &entry.aad_hash,
+        prev_hash: entry.prev_hash.as_deref(),
+        entry_hash: entry.entry_hash.as_deref(),
+    });
+    if let Some(refusal) =
+        crate::ledger::refusal(&db, &user_id, crate::ledger::Class::Apps, cost).await
+    {
+        return refusal.response();
+    }
     // Forward to the per-room DO (id_from_name(room) → atomic seq + storage).
     let namespace = ctx.env.durable_object("PLUGIN_ROOM_LOG")?;
     let stub = namespace.id_from_name(&room_id)?.get_stub()?;
@@ -473,7 +490,39 @@ pub async fn append(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     headers.set(crate::plugin_log_budget::LIMITS_HEADER, &limits.to_header())?;
     init.with_headers(headers);
     let do_req = Request::new_with_init("https://do.sezgi/append", &init)?;
-    passthrough(stub.fetch_with_request(do_req).await?).await
+    let mut answer = stub.fetch_with_request(do_req).await?;
+    if answer.status_code() != 200 {
+        return passthrough(answer).await;
+    }
+    let body: serde_json::Value = answer.json().await?;
+    mirror_log_bytes(&db, &room_id, &user_id, &body, cost).await;
+    Response::from_json(&body)
+}
+
+/// Mirror into the ledger (`member_log_bytes`) what the member now keeps in this room's log: the
+/// DO's own count when its answer says it (`usage.room_bytes`), else the last mirror plus this
+/// entry. BEST-EFFORT — the append has landed; the next one mirrors again.
+async fn mirror_log_bytes(db: &D1Database, room_id: &str, user_id: &str, answer: &serde_json::Value, cost: i64) {
+    let now = crate::utils::now_secs() as i64;
+    let stmt = match answer["usage"]["room_bytes"].as_i64() {
+        Some(bytes) => db.prepare(crate::ledger::MIRROR_LOG_SQL).bind(&[
+            JsValue::from_str(room_id),
+            JsValue::from_str(user_id),
+            crate::d1util::d1_int(bytes),
+            crate::d1util::d1_int(now),
+        ]),
+        None => db.prepare(crate::ledger::ADD_LOG_SQL).bind(&[
+            JsValue::from_str(room_id),
+            JsValue::from_str(user_id),
+            crate::d1util::d1_int(cost),
+            crate::d1util::d1_int(now),
+        ]),
+    };
+    if let Ok(stmt) = stmt {
+        if let Err(e) = stmt.run().await {
+            console_log!("plugin_log: ledger mirror failed: {e}");
+        }
+    }
 }
 
 /// `GET /plugin-log/:room/:plugin/sync?since=` — JWT + active membership → the entries after the

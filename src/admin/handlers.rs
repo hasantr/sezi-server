@@ -20,6 +20,9 @@ struct UpdateSettingsBody {
     max_storage_bytes: Option<i64>,
     /// Per-user storage cap in bytes — same 0-clears convention.
     max_user_storage_bytes: Option<i64>,
+    /// The apps part of every member's ceiling (`ledger.rs`), in bytes — same 0-clears
+    /// convention; cleared = the relay's default (2 GiB).
+    max_member_apps_bytes: Option<i64>,
     /// "Delete for everyone" window in hours: how long after a message was SENT it
     /// may still be deleted for everyone (owner-configurable, DEFAULT 48). The
     /// receiving side is what will ENFORCE it; the server only carries the value.
@@ -84,6 +87,7 @@ pub async fn update_settings(mut req: Request, ctx: RouteContext<()>) -> Result<
         && body.message_retention_days.is_none()
         && body.max_storage_bytes.is_none()
         && body.max_user_storage_bytes.is_none()
+        && body.max_member_apps_bytes.is_none()
         && body.delete_window_hours.is_none()
         && body.library_retention_days.is_none()
         && body.max_room_library_bytes.is_none()
@@ -133,6 +137,7 @@ pub async fn update_settings(mut req: Request, ctx: RouteContext<()>) -> Result<
     // Quota cap validation: negative is meaningless (0 = clear, > 0 = set).
     if body.max_storage_bytes.is_some_and(|v| v < 0)
         || body.max_user_storage_bytes.is_some_and(|v| v < 0)
+        || body.max_member_apps_bytes.is_some_and(|v| v < 0)
     {
         return json_err(400, "bad_request");
     }
@@ -244,6 +249,15 @@ pub async fn update_settings(mut req: Request, ctx: RouteContext<()>) -> Result<
         d1_int(now as i64),
     ])?;
     let mut stmts = vec![settings_stmt];
+    // The apps ceiling is its own statement (0067 added the column), so the upsert above stays
+    // the one every build writes.
+    let new_member_apps = body.max_member_apps_bytes.map(|v| if v == 0 { None } else { Some(v) });
+    if let Some(apps) = new_member_apps {
+        stmts.push(
+            db.prepare("UPDATE server_settings SET max_member_apps_bytes = ? WHERE id = 1")
+                .bind(&[d1_opt_int(apps)])?,
+        );
+    }
     if directory_policy_changed {
         stmts.push(
             db.prepare(
@@ -268,6 +282,7 @@ pub async fn update_settings(mut req: Request, ctx: RouteContext<()>) -> Result<
         "message_retention_days": new_msg_retention,
         "max_storage_bytes": new_max_storage,
         "max_user_storage_bytes": new_max_user_storage,
+        "max_member_apps_bytes": new_member_apps.flatten(),
         "delete_window_hours": new_delete_window,
         "library_retention_days": new_library_retention,
         "max_room_library_bytes": new_room_library_cap,

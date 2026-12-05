@@ -1011,6 +1011,12 @@ pub enum InnerMessage {
     /// the primary, if it is alive, shows a refuse prompt. `request_id` names the relay's request,
     /// which the receiver reads back from the relay before it believes any of it. Invisible.
     TakeoverNotice { request_id: String },
+    /// One of my own disks (`crate::own_disk`), handed to my OTHER devices on the person's
+    /// explicit act (`SendSelfState`, every device of mine), so they read and write the personal
+    /// files kept there. The most sensitive thing Sezi moves between devices — a bucket's keys —
+    /// so: FAIL-CLOSED, taken only from my own user; a room-secret-class payload, never sent to a
+    /// bot (`carries_room_secret`); never a row. Invisible; an older build drops it silently.
+    OwnDiskShare { disk: crate::own_disk::OwnDiskEntry },
     /// "Older messages are on your phone": a linked device of mine asks my PRIMARY for the next
     /// older page of one conversation (`crate::history_page`, `kernel/history_page/`). Sent once
     /// per page, `SendControl` to my own user (which reaches the primary), and the one control
@@ -1215,6 +1221,7 @@ impl InnerMessage {
                 | InnerMessage::ScheduledCancel { .. }
                 | InnerMessage::EscrowCopy { .. }
                 | InnerMessage::TakeoverNotice { .. }
+                | InnerMessage::OwnDiskShare { .. }
                 | InnerMessage::HistoryPageRequest { .. }
                 | InnerMessage::HistoryPageAnswer { .. }
                 | InnerMessage::Indirect(_)

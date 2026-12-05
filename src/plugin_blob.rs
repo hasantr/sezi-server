@@ -26,6 +26,20 @@ use worker::*;
 /// code sitting exactly at the 8 MiB plaintext limit gets a 413 from the worker.
 const MAX_CODE_SIZE: u64 = 8 * 1024 * 1024 + 64 * 1024;
 
+/// The inventory row and the uploader's charge (`ledger.rs`, class `apps`), written only while
+/// the uploader's ledger has room for it. An overwrite (a new version under the same id) is held
+/// to the ledger as if it added its size, the old version's still counted — near the ceiling a
+/// re-upload can be refused, never let past it. Binds: room, id, uploader, size, store,
+/// created_at.
+pub(crate) const UPSERT_CODE_SQL: &str = concat!(
+    "INSERT INTO plugin_code_objects (room_id, blob_id, uploader_id, size_bytes, store_id, created_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE ",
+    crate::ledger::fits_sql!(Apps, "?3", "?4"),
+    " ON CONFLICT(room_id, blob_id) DO UPDATE SET \
+       uploader_id = excluded.uploader_id, size_bytes = excluded.size_bytes, store_id = excluded.store_id \
+     RETURNING blob_id"
+);
+
 /// The shared precondition gate: JWT + device-revoked + path params + active membership.
 /// Ok → (user, room, id, role) — `role` feeds the admin check in PUT.
 ///
@@ -126,6 +140,15 @@ pub async fn put_code(mut req: Request, ctx: RouteContext<()>) -> Result<Respons
     if size == 0 || size > MAX_CODE_SIZE {
         return json_err(413, "bad_size");
     }
+    // The uploader's ledger (`ledger.rs`, class `apps`): an app's code is the bytes of the admin
+    // who installs it. Before 2026-12-05 it was charged to nobody, and any member may open a
+    // group and so be its admin. Checked before the body is read; the row below holds it again.
+    let door = crate::ledger::Door::PluginCode;
+    if let Ok(db) = ctx.env.d1("DB") {
+        if let Some(refused) = crate::quota::check_upload(&db, &user_id, door.class(), size as i64).await {
+            return refused.response();
+        }
+    }
     let bytes = req.bytes().await?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_CODE_SIZE {
         return json_err(413, "bad_size");
@@ -135,7 +158,7 @@ pub async fn put_code(mut req: Request, ctx: RouteContext<()>) -> Result<Respons
     // "every attempt failed" gives 503.
     let store_id = match router
         .put_new(
-            crate::storage::StorageClass::PluginCode,
+            crate::ledger::Charge::Member(door),
             &crate::storage::code_key(&room_id, &blob_id),
             bytes,
             "application/octet-stream",
@@ -145,29 +168,36 @@ pub async fn put_code(mut req: Request, ctx: RouteContext<()>) -> Result<Respons
         Ok(sid) => sid,
         Err(e) => return crate::storage::placement_err_response(e),
     };
-    // Inventory (plugin_code_objects) — the meta record saying where this blob lives.
-    // BEST-EFFORT: the put already succeeded, so a meta-DB failure does NOT break the upload, and
-    // a missing row is picked up by the daily maintenance backfill (R2 list → INSERT OR IGNORE).
-    // Deliberately NOT included in the quota counters. ON CONFLICT DO UPDATE refreshes
-    // size/store_id when the code is overwritten with a new version.
+    // Inventory (plugin_code_objects) — the meta record saying where this blob lives, and the
+    // uploader's charge (`ledger.rs`). BEST-EFFORT on a database failure: the put already
+    // succeeded, and a missing row is picked up by the daily maintenance backfill (R2 list →
+    // INSERT OR IGNORE). ON CONFLICT DO UPDATE refreshes size/store_id when the code is
+    // overwritten with a new version. A row the LEDGER refused (no row back) takes the blob just
+    // written to the tombstones and the upload is refused.
     if let Ok(db) = ctx.env.d1("DB") {
-        if let Ok(stmt) = db
-            .prepare(
-                "INSERT INTO plugin_code_objects (room_id, blob_id, uploader_id, size_bytes, store_id, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT(room_id, blob_id) DO UPDATE SET \
-                   uploader_id = excluded.uploader_id, size_bytes = excluded.size_bytes, store_id = excluded.store_id",
+        let size = size as i64;
+        let written = match db.prepare(UPSERT_CODE_SQL).bind(&[
+            d1_text(&room_id),
+            d1_text(&blob_id),
+            d1_text(&user_id),
+            d1_int(size),
+            d1_text(&store_id),
+            d1_int(now_secs() as i64),
+        ]) {
+            Ok(stmt) => stmt
+                .all()
+                .await
+                .ok()
+                .map(|r| r.results::<serde_json::Value>().map(|v| !v.is_empty()).unwrap_or(true)),
+            Err(_) => None,
+        };
+        if written == Some(false) {
+            crate::storage::maint::insert_orphans(
+                &db,
+                &[(store_id, crate::storage::code_key(&room_id, &blob_id), size)],
             )
-            .bind(&[
-                d1_text(&room_id),
-                d1_text(&blob_id),
-                d1_text(&user_id),
-                d1_int(size as i64),
-                d1_text(&store_id),
-                d1_int(now_secs() as i64),
-            ])
-        {
-            let _ = stmt.run().await;
+            .await;
+            return crate::ledger::refused(&db, &user_id, door.class(), size).await.response();
         }
     }
     Response::from_json(&serde_json::json!({ "ok": true, "blob_id": blob_id }))

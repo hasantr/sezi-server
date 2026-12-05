@@ -17,6 +17,8 @@ pub mod link_proof;
 pub mod media_id;
 pub mod media_meta;
 pub mod mentions;
+/// A member's own disk, handed between my own devices (`kernel/own_disk/share.rs`).
+pub mod own_disk;
 /// The framed payload: deflated when it pays, padded to a bucket (`kernel/olm_frame.rs`).
 pub mod payload_frame;
 /// Pinned messages: the cap, the durations, expiry and last-writer-wins (`kernel/message_pins.rs`).

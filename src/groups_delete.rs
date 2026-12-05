@@ -99,6 +99,10 @@ pub(super) async fn delete_group_rows(db: &D1Database, group_id: &str, now: i64)
             .bind(&[d1_text(group_id)])?,
         db.prepare("DELETE FROM plugin_epoch_floor WHERE room_id = ?")
             .bind(&[d1_text(group_id)])?,
+        // The room's plugin log goes with its Durable Object; its mirror in the members' ledger
+        // (`ledger.rs`) goes with it, giving the bytes back.
+        db.prepare("DELETE FROM member_log_bytes WHERE room_id = ?")
+            .bind(&[d1_text(group_id)])?,
     ])
     .await?;
     Ok(())

@@ -311,3 +311,25 @@ fn the_library_capability_is_read_and_granted_by_name() {
     })
     .is_err());
 }
+
+/// `ai` (2026-12-05): working with AI through Sezi's own panel — a known name, granted and
+/// consented under that name like the others; declared false it is nothing at all.
+#[test]
+fn the_ai_capability_is_read_and_granted_by_name() {
+    let m = with(|o| {
+        o.insert("capabilities".into(), serde_json::json!({ "ai": true }));
+    })
+    .unwrap();
+    assert!(m.capabilities.ai && m.capabilities.has(Capability::Ai));
+    assert!(m.capabilities.unknown.is_empty());
+    assert_eq!(m.capabilities.granted().into_iter().collect::<Vec<_>>(), vec!["ai"]);
+    let off = with(|o| {
+        o.insert("capabilities".into(), serde_json::json!({ "ai": false }));
+    })
+    .unwrap();
+    assert!(off.capabilities.granted().is_empty());
+    assert!(with(|o| {
+        o.insert("capabilities".into(), serde_json::json!({ "ai": {} }));
+    })
+    .is_err());
+}

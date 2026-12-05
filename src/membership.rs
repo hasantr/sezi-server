@@ -445,6 +445,11 @@ pub(crate) async fn delete_membership(
         .bind(&[d1_text(target_id)])?,
         db.prepare("DELETE FROM user_storage WHERE user_id=?")
             .bind(&[d1_text(target_id)])?,
+        // The storage ledger's own rows for the account (`ledger.rs`).
+        db.prepare("DELETE FROM member_storage_limits WHERE user_id=?")
+            .bind(&[d1_text(target_id)])?,
+        db.prepare("DELETE FROM member_log_bytes WHERE user_id=?")
+            .bind(&[d1_text(target_id)])?,
         // After the guard, the target is still a member as far as this transaction's snapshot
         // is concerned.
         db.prepare("DELETE FROM users WHERE id=?")

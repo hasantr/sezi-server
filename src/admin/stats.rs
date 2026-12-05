@@ -138,8 +138,10 @@ pub async fn stats(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let push = crate::push::config::status(&ctx.env).await;
     let fcm_mode = push.mode;
     // Whether a TURN credential can be issued at all — the owner screen needs it to say
-    // whether calls between DIFFERENT networks will connect. Write-only: the bool only.
-    let turn_configured = crate::turn::is_configured(&ctx.env).await;
+    // whether calls between DIFFERENT networks will connect. Write-only: the bool, the source in
+    // force and the own server's addresses (handed to every member anyway) — never a key.
+    let turn = crate::turn::status(&ctx.env).await;
+    let turn_configured = turn.configured;
     // Group calls through the SFU: set or not (never the values), route, cap, the month's
     // reported egress and warnings, the top groups (sfu/mod.rs). Absent on an older server.
     let sfu = crate::sfu::stats_block(&ctx.env, &db).await;
@@ -185,7 +187,9 @@ pub async fn stats(req: Request, ctx: RouteContext<()>) -> Result<Response> {
             .unwrap_or(0),
         Err(_) => 0,
     };
-    let turn_cap = crate::turn::monthly_cap(&ctx.env);
+    // The owner's own TURN server is counted and never capped (no bill): 0, which every app reads
+    // as "no ceiling to draw against".
+    let turn_cap = if turn.mode == "own" { 0 } else { crate::turn::monthly_cap(&ctx.env) };
 
     // Daily media volume — fed by the count_bump hooks in media/handlers.rs; read_today
     // fails open (missing table/row → 0).
@@ -221,6 +225,19 @@ pub async fn stats(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let (max_room_library, library_days) = caps
         .map(|c| (c.max_room_library_bytes, c.library_retention_days))
         .unwrap_or((None, None));
+    // The apps part of every member's ceiling (`ledger.rs`, 0067), read apart so a relay whose
+    // migration has not run still answers the caps above.
+    #[derive(Deserialize)]
+    struct AppsCap {
+        max_member_apps_bytes: Option<i64>,
+    }
+    let max_member_apps = db
+        .prepare("SELECT max_member_apps_bytes FROM server_settings WHERE id = 1 LIMIT 1")
+        .first::<AppsCap>(None)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|c| c.max_member_apps_bytes);
 
     // The BADGE on the panel's main card: store count, unhealthy count (last_health_ok=0
     // only; NULL = never probed is NOT counted) and whether anything is draining. The
@@ -257,6 +274,7 @@ pub async fn stats(req: Request, ctx: RouteContext<()>) -> Result<Response> {
             "max_storage_bytes": max_storage,
             "max_user_storage_bytes": max_user_storage,
             "max_room_library_bytes": max_room_library,
+            "max_member_apps_bytes": max_member_apps,
         },
         // Monthly video-call (TURN) usage + daily media volume.
         "turn": { "issued_month": turn_issued, "cap": turn_cap },
@@ -302,6 +320,10 @@ pub async fn stats(req: Request, ctx: RouteContext<()>) -> Result<Response> {
         // an own project. Absent on an older server → 0.
         "fcm_relay_routed_devices": push.relay_routed,
         "turn_configured": turn_configured,
+        // Which TURN source is in force (`cloudflare` | `own` | `off`) and the own server's
+        // addresses. Additive: an older app reads only the bool.
+        "turn_mode": turn.mode,
+        "turn_own_urls": turn.own_urls,
         "sfu": sfu,
         // Shipped under the SAME `version` as the storage badge — a client cannot gate on
         // the version number for it, only on the key's presence. Absent on an older server

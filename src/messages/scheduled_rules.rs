@@ -81,6 +81,12 @@ pub(crate) fn fanout_bucket(sender_id: &str) -> String {
     format!("msg:grp_fanout:{sender_id}")
 }
 
+/// That bucket as an exact limit (`crate::user_limit`): 6,000 devices reached a minute, a send
+/// weighing the devices it reaches.
+pub(crate) fn fanout_limit(sender_id: &str, width: usize) -> crate::user_limit::Check {
+    crate::user_limit::Check::weighted(fanout_bucket(sender_id), 6000, 60, width.max(1) as u64)
+}
+
 /// A kind-3 envelope is the relay's own to hand over, at its time: refused on the ordinary send
 /// path (`/messages/send`, the socket's `send`), so a member or contact cannot inject one as if it
 /// had been released (review finding 2). The receiver's digest check stands either way.

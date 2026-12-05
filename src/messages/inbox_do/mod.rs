@@ -19,6 +19,7 @@ mod self_read;
 mod scheduled;
 mod takeover_nudge;
 mod upgrade_refusal;
+mod user_limit;
 use upgrade_refusal::refuse_unverified_upgrade;
 mod wake_gate;
 mod ws;
@@ -323,6 +324,8 @@ impl DurableObject for UserInbox {
             (Method::Post, "/notify-member") => self.notify_member(req).await,
             (Method::Post, "/fanout") => self.fanout_hop(req).await,
             (Method::Post, "/devices-changed") => self.devices_changed(req).await, // dead_devices.rs
+            (Method::Post, "/limit") => self.limit_route(req).await, // crate::user_limit
+            (Method::Post, "/limit/held") => self.limit_held_route(req).await, // a read of one bucket
             // A scheduled message of THIS account held or let go (`scheduled.rs`); reached only
             // from `messages/scheduled.rs`, for the caller's own inbox.
             (Method::Post, "/scheduled-put") => self.scheduled_put(req).await,
@@ -692,6 +695,8 @@ impl UserInbox {
         storage.sql().exec_raw(wake_gate::WAKE_GATE_TABLE_SQL, sql_no_args())?;
         // Each device's push key (`push_keys.rs`).
         storage.sql().exec_raw(push_keys::PUSH_KEYS_TABLE_SQL, sql_no_args())?;
+        // The owner's exact limits (`crate::user_limit`).
+        storage.sql().exec_raw(crate::user_limit::TABLE_SQL, sql_no_args())?;
         // Scheduled messages this account handed over, held until their time (`scheduled.rs`).
         self.ensure_scheduled_table()?;
         // The initial arm goes through `ensure_alarm` (3 bounded retries, logs on failure) rather

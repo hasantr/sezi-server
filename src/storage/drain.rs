@@ -198,7 +198,7 @@ async fn move_one(db: &D1Database, router: &StorageRouter, row: &MoveRow) -> Mov
     // 2. Place onto the remaining backends under the SAME key (the mod.rs key scheme is
     //    backend-agnostic → a move is a copy, the key never changes). put_new only writes
     //    to 'active' backends, so the draining source is not a candidate.
-    let target = match router.put_new(class, &key, obj.bytes, &obj.content_type).await {
+    let target = match router.put_new(crate::ledger::Charge::Moved(class), &key, obj.bytes, &obj.content_type).await {
         Ok(t) => t,
         Err(_) => return MoveOutcome::NoTarget,
     };

@@ -287,21 +287,19 @@ impl UserInbox {
                         return Ok(());
                     }
                 };
-                // Rate-limit parity for the hot path: the SAME KV bucket and parameters as HTTP
-                // `/messages/send`, so the two share one 300/60s per-user limit rather than
-                // leaving the socket an unlimited way to bloat the recipient DO's SQLite. It runs
-                // after the revoke check and before the /notify. A missing RATE_LIMIT KV binding
-                // (the self-host template ships none) is fail-open.
-                if !crate::ratelimit::check_rate_limit_env(
-                    &self.env,
-                    &crate::messages::handlers::send_rate_limit_key(&sender_id),
-                    300,
-                    60,
-                )
-                .await
-                {
+                // Rate-limit parity for the hot path: the SAME bucket as HTTP `/messages/send`,
+                // so the two share one 300/60s per-user limit rather than leaving the socket an
+                // unlimited way to bloat the recipient DO's SQLite. Counted exactly, here in the
+                // sender's own inbox (`crate::user_limit`), after the revoke check and before the
+                // /notify. A count that cannot be written refuses, as a D1 error does.
+                let limit_code = match self.limit_take(&[crate::messages::handlers::send_limit(&sender_id)]) {
+                    crate::user_limit::Gate::Allowed => None,
+                    crate::user_limit::Gate::Refused { .. } => Some("rate_limited"),
+                    crate::user_limit::Gate::Unavailable => Some("authorization_unavailable"),
+                };
+                if let Some(code) = limit_code {
                     let _ = ws.send_with_str(
-                        serde_json::json!({"type":"send_err","ref":reff,"code":"rate_limited"})
+                        serde_json::json!({"type":"send_err","ref":reff,"code":code})
                             .to_string()
                             .as_str(),
                     );
@@ -363,7 +361,16 @@ impl UserInbox {
                     #[serde(default)]
                     delivered_live: bool,
                 }
-                let wake = decision.wake(ws_send_wake(&value), ws_send_room_ring(&value));
+                // Past the urgent cap the ask is an ordinary wake, never a refusal — counted here
+                // in the sender's own inbox, before the decision makes it a wake (`urgent_wake.rs`).
+                let asked = ws_send_wake(&value);
+                let asked = if asked.urgent() {
+                    let checks = crate::messages::urgent_wake::checks(&sender_id, recipient_id);
+                    crate::messages::urgent_wake::after_cap(asked, self.limit_take(&checks))
+                } else {
+                    asked
+                };
+                let wake = decision.wake(asked, ws_send_room_ring(&value));
                 let live = ws_send_live(&value);
                 let mut acks: Vec<serde_json::Value> = Vec::with_capacity(env_items.len());
                 for (dev, env_b64) in &env_items {
@@ -519,15 +526,10 @@ impl UserInbox {
                 // Rate-limit parity again, before the forward to the peer DO: the same SEPARATE
                 // bucket as HTTP read (`msg:read:{reader_id}`, 300/60s), so reads are bounded
                 // together and legitimate read traffic does not eat the send quota. Over the
-                // limit is swallowed silently, as this arm is fire-and-forget. A missing KV
-                // binding is fail-open.
-                if !crate::ratelimit::check_rate_limit_env(
-                    &self.env,
-                    &crate::messages::handlers::read_rate_limit_key(&reader_id),
-                    300,
-                    60,
-                )
-                .await
+                // limit is swallowed silently, as this arm is fire-and-forget. Counted exactly in
+                // this inbox (`crate::user_limit`).
+                if self.limit_take(&[crate::messages::handlers::read_limit(&reader_id)])
+                    != crate::user_limit::Gate::Allowed
                 {
                     return Ok(()); // over the limit → swallow silently
                 }

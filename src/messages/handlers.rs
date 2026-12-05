@@ -28,6 +28,16 @@ pub(crate) fn read_rate_limit_key(user_id: &str) -> String {
     format!("msg:read:{user_id}")
 }
 
+/// A member's sends, HTTP and socket together: 300 a minute (`crate::user_limit`).
+pub(crate) fn send_limit(user_id: &str) -> crate::user_limit::Check {
+    crate::user_limit::Check::new(send_rate_limit_key(user_id), 300, 60)
+}
+
+/// A member's read receipts, HTTP and socket together: 300 a minute, apart from the sends.
+pub(crate) fn read_limit(user_id: &str) -> crate::user_limit::Check {
+    crate::user_limit::Check::new(read_rate_limit_key(user_id), 300, 60)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirectHttpError {
     status: u16,
@@ -266,17 +276,10 @@ pub async fn send(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     // Per-user rate limit, so envelopes differing by a byte cannot slip past the 60s dedup and
     // bloat the UserInbox DO's SQLite. 300/60s sits above the busiest legitimate conversation
     // while still cutting automated spam. A group fan-out is ONE hit here however wide it is; the
-    // weighted guard further down covers the amplification. The KV binding is optional, and
-    // without it check_rate_limit_env fails open.
-    if !crate::ratelimit::check_rate_limit_env(
-        &ctx.env,
-        &send_rate_limit_key(&sender_id),
-        300,
-        60,
-    )
-    .await
-    {
-        return json_err(429, "rate_limited");
+    // weighted guard further down covers the amplification. Counted exactly in the sender's own
+    // inbox, the bucket the socket send shares (`crate::user_limit`); never fails open.
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &sender_id, &[send_limit(&sender_id)]).await {
+        return Ok(resp);
     }
     let body: SendBody = match req.json().await {
         Ok(b) => b,
@@ -320,6 +323,9 @@ pub async fn send(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     };
     let namespace = ctx.env.durable_object("USER_INBOX")?;
     let wake = WakeIntent::from_flags(body.silent, body.urgent);
+    // Past the urgent cap the ask is an ordinary wake, never a refusal (`urgent_wake.rs`).
+    let target = body.group_id.as_deref().or(body.recipient_id.as_deref()).unwrap_or("");
+    let wake = crate::messages::urgent_wake::capped(&ctx.env, &sender_id, target, wake).await;
 
     // ---- GROUP path: one call per member, the wake sent by the member's inbox (D8) ----
     if let Some(group_id) = body.group_id.as_deref() {
@@ -508,16 +514,10 @@ pub async fn read(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     };
     // Without this guard the WS read limit could simply be bypassed over HTTP, pushing unlimited
     // forward-reads into the peer DO. Its own bucket, so legitimate read traffic does not eat the
-    // send quota; the HTTP path rejects with 429 where the WS path silently drops.
-    if !crate::ratelimit::check_rate_limit_env(
-        &ctx.env,
-        &read_rate_limit_key(&recipient_id),
-        300,
-        60,
-    )
-        .await
-    {
-        return json_err(429, "rate_limited");
+    // send quota; the HTTP path rejects with 429 where the WS path silently drops. Exact, in the
+    // reader's own inbox (`crate::user_limit`).
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &recipient_id, &[read_limit(&recipient_id)]).await {
+        return Ok(resp);
     }
     let body: ReadBody = match req.json().await {
         Ok(b) => b,

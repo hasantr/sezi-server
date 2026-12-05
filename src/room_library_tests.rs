@@ -528,6 +528,41 @@ fn deletion_is_for_the_uploader_or_a_group_admin() {
     assert!(!body.contains("require_owner(") && !body.contains("require_admin("));
 }
 
+/// A plain member uploads only under `rec: all`; the reading is the core's `room_rec_policy`
+/// (absent, unknown or a corrupt bag = `admins`). An administrator is never asked.
+#[test]
+fn a_plain_member_uploads_only_while_every_member_may_record() {
+    assert!(member_may_upload(Some(r#"{"rec":"all","call_route":"sfu"}"#)));
+    for closed in [
+        None,
+        Some("{}"),
+        Some(r#"{"rec":"admins"}"#),
+        Some(r#"{"rec":"off"}"#),
+        Some(r#"{"rec":"ALL"}"#),
+        Some(r#"{"rec":true}"#),
+        Some("not json"),
+    ] {
+        assert!(!member_may_upload(closed), "{closed:?}");
+    }
+    let body = handler("put_object");
+    let check = body.find("if !is_group_admin(&role)").expect("the member check left the PUT");
+    assert!(body[check..].contains("member_may_upload("));
+    let again = body.find("existing.uploader_id == user_id").unwrap();
+    let store = body.find(".put_new(").unwrap();
+    assert!(again < check && check < store, "after the retry's answer, before anything is stored");
+
+    // The settings read against the real schema.
+    let db = library_db();
+    db.execute("UPDATE groups SET settings_json = ?1 WHERE id = 'room-a'", params![r#"{"rec":"all"}"#])
+        .unwrap();
+    let read = |room: &str| -> Option<Option<String>> {
+        db.query_row(ROOM_SETTINGS_SQL, params![room], |r| r.get(0)).optional().unwrap()
+    };
+    assert_eq!(read("room-a"), Some(Some(r#"{"rec":"all"}"#.into())));
+    assert_eq!(read("room-b"), Some(None));
+    assert_eq!(read("gone"), None);
+}
+
 /// The DELETE tombstones before it drops, inside one batch — the order is the argument.
 #[test]
 fn the_delete_batch_orphans_before_it_deletes() {
@@ -538,13 +573,16 @@ fn the_delete_batch_orphans_before_it_deletes() {
     assert!(orphan < delete, "the tombstone must be written before the row it reads is dropped");
 }
 
-/// Library bytes are the ROOM's: the upload must charge the server total through
-/// `library_added` and must not reach for the uploader's counter.
+/// Library bytes are the UPLOADER's in the ledger (class `files`, held by the row's INSERT and
+/// pre-checked before the body is read) and the server total's through `library_added`; the media
+/// door's counter is never touched.
 #[test]
-fn an_upload_is_charged_to_the_room_not_the_uploader() {
+fn an_upload_is_charged_to_its_uploader_and_the_server_total() {
     let body = handler("put_object");
     assert!(body.contains("crate::usage::library_added("));
-    assert!(!body.contains("media_added(") && !body.contains("check_upload("));
+    assert!(body.contains("crate::ledger::refusal(&db, &user_id, door.class()"));
+    assert!(INSERT_OBJECT_SQL.contains("member_storage_limits"), "the INSERT carries the ledger");
+    assert!(!body.contains("media_added("));
 }
 
 /// `/capabilities` tells a client the library exists — only where a store does, like media —

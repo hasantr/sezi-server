@@ -89,8 +89,8 @@ pub async fn put(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
         Err(resp) => return Ok(resp),
     };
     // The send bucket: a schedule is a send made ahead of time.
-    if !crate::ratelimit::check_rate_limit_env(&ctx.env, &super::handlers::send_rate_limit_key(&sender_id), 300, 60).await {
-        return json_err(429, "rate_limited");
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &sender_id, &[super::handlers::send_limit(&sender_id)]).await {
+        return Ok(resp);
     }
     let body: PutBody = match req.json().await {
         Ok(b) => b,
@@ -137,8 +137,8 @@ pub async fn put(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     // send pays (`group_fanout.rs`): a schedule is a send made ahead, and a release whose time has
     // come (≤ `MAX_LATE_MS` past) is a send made at once (review finding 9).
     let width: usize = body.targets.iter().map(|t| t.device_ids.len()).sum();
-    if !crate::ratelimit::check_rate_limit_weighted_env(&ctx.env, &rules::fanout_bucket(&sender_id), 6000, 60, width).await {
-        return json_err(429, "rate_limited");
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &sender_id, &[rules::fanout_limit(&sender_id, width)]).await {
+        return Ok(resp);
     }
     let (recipient_id, group_id) = match conversation {
         Conversation::Direct(r) => (Some(r), None),

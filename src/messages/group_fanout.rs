@@ -438,18 +438,13 @@ pub(crate) async fn fan_out_group(
     let width = fanout_width(&members);
     // A second guard, weighted by fan-out WIDTH in devices: one group send stores a pending row
     // per device, which the single-hit `msg:send` bucket counts as one event. 6000 units/60s
-    // permits ~23 sends/min into a full 256-member group and far more into small ones.
-    if width > 0
-        && !crate::ratelimit::check_rate_limit_weighted_env(
-            env,
-            &crate::messages::scheduled_rules::fanout_bucket(&msg.sender_id),
-            6000,
-            60,
-            width,
-        )
-        .await
-    {
-        return json_err(429, "rate_limited");
+    // permits ~23 sends/min into a full 256-member group and far more into small ones. Counted
+    // exactly in the sender's own inbox (`crate::user_limit`).
+    if width > 0 {
+        let check = crate::messages::scheduled_rules::fanout_limit(&msg.sender_id, width);
+        if let Err(resp) = crate::user_limit::admit_or_refuse(env, &msg.sender_id, &[check]).await {
+            return Ok(resp);
+        }
     }
 
     // What THIS invocation already spent provisioning a cold isolate is charged here, measured

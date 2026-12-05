@@ -7,10 +7,13 @@
 //! (FrameCryptor) with a key the relay never sees.
 //!
 //! The month's egress is counted from the members' own reports (what each received), clamped to
-//! what the elapsed time could carry; the cap and the owner's warnings run on that figure.
+//! what the elapsed time could carry, and never less than the floor of the video each session
+//! pulls (`floor.rs`, since 2026-12-05); the cap and the owner's warnings run on that figure.
 
 pub mod cf;
+mod charge;
 pub mod config;
+pub mod floor;
 pub mod policy;
 
 
@@ -26,10 +29,33 @@ pub(crate) const SQL_USAGE: &str =
     "SELECT egress_bytes, warned_80, warned_100 FROM sfu_usage WHERE month = ? LIMIT 1";
 pub(crate) const SQL_INSERT_SESSION: &str = "INSERT INTO sfu_sessions \
      (session_id, room_id, call_id, user_id, created_at) VALUES (?, ?, ?, ?, ?)";
-pub(crate) const SQL_SESSION: &str = "SELECT room_id, call_id, user_id, created_at, last_report_at \
-     FROM sfu_sessions WHERE session_id = ? LIMIT 1";
-pub(crate) const SQL_CALL_SESSIONS: &str =
-    "SELECT session_id FROM sfu_sessions WHERE room_id = ? AND call_id = ?";
+pub(crate) const SQL_SESSION: &str = "SELECT room_id, call_id, user_id, created_at, last_report_at, \
+     closed_at, pulled_json, floor_at, floor_bytes FROM sfu_sessions WHERE session_id = ? LIMIT 1";
+/// The sessions a member may pull from: the call's OTHER members' open ones. Never the caller's
+/// own — the app pulls everyone in the call but itself (`group_call_sfu.dart`), and a pull of
+/// one's own tracks is egress for nothing (audit 2026-12-05). Bind: room, call, caller.
+pub(crate) const SQL_CALL_SESSIONS: &str = "SELECT session_id FROM sfu_sessions \
+     WHERE room_id = ?1 AND call_id = ?2 AND user_id != ?3 AND closed_at IS NULL";
+/// After a member opens a session, every older open one of theirs in the same call but the newest
+/// [`policy::OPEN_SESSIONS_PER_CALL`] is closed at the relay: no pull, update or report on it
+/// again. A recovery's new side keeps the side it replaces until a third comes. Bind: now, user,
+/// room, call, how many stay open.
+pub(crate) const SQL_RETIRE_OLD: &str = "UPDATE sfu_sessions SET closed_at = ?1 \
+     WHERE user_id = ?2 AND room_id = ?3 AND call_id = ?4 AND closed_at IS NULL \
+       AND session_id NOT IN (SELECT session_id FROM sfu_sessions \
+         WHERE user_id = ?2 AND room_id = ?3 AND call_id = ?4 AND closed_at IS NULL \
+         ORDER BY created_at DESC, rowid DESC LIMIT ?5)";
+/// The OTHER people in a call now: open sessions that reported, or opened, within the running
+/// window. Bind: room, call, caller, since.
+pub(crate) const SQL_CALL_OTHERS: &str = "SELECT COUNT(DISTINCT user_id) AS n FROM sfu_sessions \
+     WHERE room_id = ?1 AND call_id = ?2 AND user_id != ?3 AND closed_at IS NULL \
+       AND COALESCE(last_report_at, created_at) >= ?4";
+/// A session's floor ledger moved (`floor.rs`), only over the state it was read in — a concurrent
+/// call on the same session reads again rather than losing a pull. Bind: pulled_json, floor_at,
+/// floor_bytes, session, then the floor_at, pulled_json and floor_bytes read.
+pub(crate) const SQL_SET_FLOOR: &str = "UPDATE sfu_sessions SET pulled_json = ?1, floor_at = ?2, \
+     floor_bytes = ?3 WHERE session_id = ?4 AND floor_at IS ?5 AND pulled_json IS ?6 \
+     AND floor_bytes IS ?7 RETURNING session_id";
 /// Whether a call is going on: how many of its sessions reported media since a moment (a
 /// session only opened says nothing — opening one is what is being decided), and when its first
 /// session opened (the call's age).
@@ -77,6 +103,10 @@ struct SessionRow {
     user_id: String,
     created_at: i64,
     last_report_at: Option<i64>,
+    closed_at: Option<i64>,
+    pulled_json: Option<String>,
+    floor_at: Option<i64>,
+    floor_bytes: Option<i64>,
 }
 
 /// The month's usage row; zeros when there is none (or the table is missing — fail open).
@@ -154,17 +184,15 @@ pub async fn new_session(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         Err(resp) => return Ok(resp),
     };
     let now = now_secs() as i64;
-    // Each session is a call to Cloudflare on the owner's app: braked per member in KV, bounded
-    // per member in D1 (the brake fails open).
-    let brake = crate::ratelimit::admit_env(
-        &ctx.env,
-        &policy::session_rate_key(&uid),
+    // Each session is a call to Cloudflare on the owner's app: paced per member, exactly, in their
+    // own inbox (`crate::user_limit`), and bounded per member per day in D1.
+    let pace = crate::user_limit::Check::new(
+        policy::session_rate_key(&uid),
         policy::SESSIONS_PER_WINDOW,
         policy::SESSION_WINDOW_SECS,
-    )
-    .await;
-    if let crate::ratelimit::Admission::Refused { retry_after_s } = brake {
-        return crate::respond::rate_limited(retry_after_s);
+    );
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &uid, &[pace]).await {
+        return Ok(resp);
     }
     #[derive(Deserialize)]
     struct Opened {
@@ -178,6 +206,27 @@ pub async fn new_session(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         .map_or(0, |o| o.n);
     if !policy::session_within_bound(opened) {
         return crate::respond::rate_limited(SESSION_BOUND_RETRY_SECS);
+    }
+    // The call's size, which `/calls/sfu/status` announces as `max_video` and the app holds itself
+    // to: held here too, so a modified client cannot open the owner's SFU to a crowd of its own
+    // (audit 2026-12-05). A member already in the call (a rejoin, a new side) is not counted twice.
+    #[derive(Deserialize)]
+    struct Others {
+        n: i64,
+    }
+    let others = db
+        .prepare(SQL_CALL_OTHERS)
+        .bind(&[
+            d1_text(&body.room_id),
+            d1_text(&body.call_id),
+            d1_text(&uid),
+            d1_int(now - policy::RUNNING_CALL_WINDOW_SECS),
+        ])?
+        .first::<Others>(None)
+        .await?
+        .map_or(0, |o| o.n);
+    if !policy::call_has_room(others) {
+        return json_err(409, "call_full");
     }
     let d = decision_for(&ctx.env, &db, &body.room_id).await?;
     if !d.available {
@@ -212,6 +261,17 @@ pub async fn new_session(mut req: Request, ctx: RouteContext<()>) -> Result<Resp
         .bind(&[d1_text(&session_id), d1_text(&body.room_id), d1_text(&body.call_id), d1_text(&uid), d1_int(now)])?
         .run()
         .await?;
+    // At most this many open sessions per member per call: the older ones are closed at the relay.
+    db.prepare(SQL_RETIRE_OLD)
+        .bind(&[
+            d1_int(now),
+            d1_text(&uid),
+            d1_text(&body.room_id),
+            d1_text(&body.call_id),
+            d1_int(policy::OPEN_SESSIONS_PER_CALL),
+        ])?
+        .run()
+        .await?;
     if let Ok(stmt) = db.prepare(SQL_PRUNE_SESSIONS).bind(&[d1_int(now - SESSION_KEEP_SECS)]) {
         let _ = stmt.run().await;
     }
@@ -234,6 +294,10 @@ async fn own_session(
     let Some(row) = row.filter(|r| r.user_id == uid) else {
         return Err(refuse("not_your_session"));
     };
+    // Closed at the relay when the member opened a newer side in the same call (`SQL_RETIRE_OLD`).
+    if row.closed_at.is_some() {
+        return Err(refuse("session_closed"));
+    }
     match group_role(db, &row.room_id, &uid).await {
         Ok(Some(_)) => Ok((uid, row)),
         _ => Err(refuse("not_member")),
@@ -244,12 +308,35 @@ fn session_param(ctx: &RouteContext<()>) -> Option<String> {
     ctx.param("sid").filter(|s| !s.is_empty() && s.len() <= 128).cloned()
 }
 
-async fn forward(env: &Env, db: &D1Database, method: Method, path: String, body: String) -> Result<Response> {
+/// Pass a session's call to Cloudflare and its answer back; with a 2xx answer, move the session's
+/// floor ledger by what the call did (`charge::record`). The ledger is the owner's measure, never
+/// the member's: a ledger that cannot be written is logged and the call goes on.
+async fn forward(
+    env: &Env,
+    db: &D1Database,
+    sid: &str,
+    method: Method,
+    tail: &str,
+    body: (String, &serde_json::Value),
+) -> Result<Response> {
     let Some((app_id, token)) = config::app(env, db).await else {
         return json_err(409, "not_configured");
     };
-    let (status, text) = cf::call(&app_id, &token, method, &path, Some(body)).await?;
-    let mut resp = Response::ok(text)?.with_status(status);
+    let (text, request) = body;
+    let (status, answer) = cf::call(&app_id, &token, method, &format!("sessions/{sid}/{tail}"), Some(text)).await?;
+    if (200..300).contains(&status) {
+        let parsed = serde_json::from_str::<serde_json::Value>(&answer).unwrap_or_default();
+        let event = match tail {
+            "tracks/new" => charge::FloorEvent::New(request, &parsed),
+            "tracks/update" => charge::FloorEvent::Update(request),
+            "tracks/close" => charge::FloorEvent::Close(request),
+            _ => charge::FloorEvent::Touch,
+        };
+        if let Err(e) = charge::record(env, db, sid, event, now_secs() as i64).await {
+            console_log!("sfu: floor ledger not moved (session={sid}): {e:?}");
+        }
+    }
+    let mut resp = Response::ok(answer)?.with_status(status);
     resp.headers_mut().set("content-type", "application/json")?;
     Ok(resp)
 }
@@ -280,7 +367,7 @@ async fn checked_forward(
         return json_err(400, "bad_request");
     };
     let db = ctx.env.d1("DB")?;
-    let (_, row) = match own_session(req, &ctx.env, &db, &sid).await {
+    let (uid, row) = match own_session(req, &ctx.env, &db, &sid).await {
         Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
@@ -290,7 +377,7 @@ async fn checked_forward(
     }
     let allowed: Vec<String> = db
         .prepare(SQL_CALL_SESSIONS)
-        .bind(&[d1_text(&row.room_id), d1_text(&row.call_id)])?
+        .bind(&[d1_text(&row.room_id), d1_text(&row.call_id), d1_text(&uid)])?
         .all()
         .await?
         .results::<Sid>()?
@@ -300,7 +387,7 @@ async fn checked_forward(
     if !policy::remote_tracks_ok(&body, &allowed) {
         return json_err(403, "foreign_track");
     }
-    forward(&ctx.env, &db, method, format!("sessions/{sid}/{tail}"), text).await
+    forward(&ctx.env, &db, &sid, method, tail, (text, &body)).await
 }
 
 /// `PUT /calls/sfu/sessions/:sid/renegotiate` — passed through for the session's owner.
@@ -316,14 +403,14 @@ pub async fn close_tracks(mut req: Request, ctx: RouteContext<()>) -> Result<Res
 async fn passthrough_put(req: &mut Request, ctx: &RouteContext<()>, tail: &str) -> Result<Response> {
     let Some(sid) = session_param(ctx) else { return json_err(400, "bad_request") };
     let text = req.text().await.unwrap_or_default();
-    if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) else {
         return json_err(400, "bad_request");
-    }
+    };
     let db = ctx.env.d1("DB")?;
     if let Err(resp) = own_session(req, &ctx.env, &db, &sid).await {
         return Ok(resp);
     }
-    forward(&ctx.env, &db, Method::Put, format!("sessions/{sid}/{tail}"), text).await
+    forward(&ctx.env, &db, &sid, Method::Put, tail, (text, &body)).await
 }
 
 #[derive(Deserialize, Default)]
@@ -354,29 +441,21 @@ pub async fn usage(mut req: Request, ctx: RouteContext<()>) -> Result<Response> 
         Err(_) => None,
     };
     let since = member_since.unwrap_or(row.last_report_at.unwrap_or(row.created_at));
-    let counted = policy::clamp_report(body.egress_bytes, now - since);
-    // A report of nothing changes nothing — not even "last reported": that moment is what keeps
-    // a call counted as going on past the month's limit (`admits_running_call`), and only media
-    // that actually arrives may keep it so.
+    let reported = policy::clamp_report(body.egress_bytes, now - since);
+    // At least the floor of what this session pulls (`floor.rs`): a report of zero no longer
+    // keeps a session's egress off the month.
+    let (floor_charged, floor_now) = charge::record(&ctx.env, &db, &body.session_id, charge::FloorEvent::Report, now)
+        .await
+        .unwrap_or((0, 0));
+    let counted = floor::report_counts(reported, floor_charged, floor_now);
     if counted <= 0 {
         return Response::from_json(&serde_json::json!({ "counted": 0 }));
     }
-    let month = crate::turn::current_month_utc();
-    db.batch(vec![
-        db.prepare(SQL_ADD_USAGE).bind(&[d1_text(&month), d1_int(counted)])?,
-        db.prepare(SQL_ADD_ROOM_USAGE).bind(&[d1_text(&month), d1_text(&row.room_id), d1_int(counted)])?,
-        db.prepare(SQL_TOUCH_REPORT).bind(&[d1_int(now), d1_text(&body.session_id)])?,
-    ])
-    .await?;
-    let after = month_usage(&db, &month).await;
-    let cap = config::cap_gb(&ctx.env, &db).await;
-    let (w80, w100) = policy::crossed(after.egress_bytes, cap, after.warned_80 != 0, after.warned_100 != 0);
-    if w80 || w100 {
-        db.prepare(SQL_SET_WARNED)
-            .bind(&[d1_int(w80 as i64), d1_int(w100 as i64), d1_text(&month)])?
-            .run()
-            .await?;
-    }
+    // A report of nothing moves nothing — not even "last reported": that moment is what keeps a
+    // call counted as going on past the month's limit (`admits_running_call`), and only media the
+    // member says arrived may keep it so; a floor alone is charged without it.
+    let touch = (reported > 0).then_some((now, body.session_id.as_str()));
+    charge::charge(&ctx.env, &db, &row.room_id, counted, touch).await?;
     Response::from_json(&serde_json::json!({ "counted": counted }))
 }
 

@@ -311,15 +311,10 @@ pub async fn create_request(mut req: Request, ctx: RouteContext<()>) -> Result<R
     if gate.granted != 0 {
         return json_err(409, "already_contact");
     }
-    if !crate::ratelimit::check_rate_limit_env(
-        &ctx.env,
-        &format!("contact:request:{}", auth.user_id),
-        12,
-        3600,
-    )
-    .await
-    {
-        return json_err(429, "rate_limited");
+    // Exact, in the requester's own inbox (`crate::user_limit`): a request lands with someone else.
+    let check = crate::user_limit::Check::new(format!("contact:request:{}", auth.user_id), 12, 3600);
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &auth.user_id, &[check]).await {
+        return Ok(resp);
     }
     let now = now_secs() as i64;
     let source_event = random_b64u(18);

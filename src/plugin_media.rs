@@ -4,9 +4,9 @@
 //! A deliberate hybrid sitting BETWEEN the two existing channels:
 //!   - INHERITED from `plugin_blob`: room-scoped R2 key (IDOR closed) + active-membership +
 //!     device-revoked gate (the SHARED `plugin_blob::gate`) + PERSISTENT (no TTL, no ack-delete).
-//!   - INHERITED from `media`: the 50 MiB ceiling + quota/usage accounting (the SAME
-//!     `check_upload` / `media_added` / `count_bump` counters → the storage cap applies to the SUM
-//!     of both channels).
+//!   - INHERITED from `media`: the 50 MiB ceiling + quota/usage accounting (`check_upload`,
+//!     `media_added`, `count_bump`); in the storage ledger (`ledger.rs`) its bytes are the
+//!     uploader's, class `apps`, held to the member's ceiling and its apps part.
 //!
 //! The one place it DIVERGES from `plugin_blob`: there is NO admin gate. Any active member may
 //! upload, because this is user-generated media inside a plugin (photos/files). CODE is
@@ -153,13 +153,12 @@ pub async fn put_media(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         }))?;
         return Ok(resp.with_status(MEDIA_FULL_STATUS));
     }
-    // Quota ENFORCEMENT: the SAME check_upload as `media` (server_stats + user_storage vs the
-    // owner's caps). FAIL-OPEN: if a cap or counter cannot be read, nothing is rejected; a NULL
-    // cap means unlimited. Runs BEFORE the body is buffered — no point holding 50 MiB we are
-    // about to reject.
-    if let Some(scope) = crate::quota::check_upload(&db, &user_id, size as i64).await {
-        let resp = Response::from_json(&serde_json::json!({ "error": "quota_exceeded", "scope": scope }))?;
-        return Ok(resp.with_status(429));
+    // Quota: the server total and the member's ledger (`ledger.rs`, class `apps`), BEFORE the
+    // body is buffered — no point holding 50 MiB we are about to reject. The row's INSERT below
+    // holds the member's ceiling again, atomically.
+    let door = crate::ledger::Door::PluginMedia;
+    if let Some(refused) = crate::quota::check_upload(&db, &user_id, door.class(), size as i64).await {
+        return refused.response();
     }
     let bytes = req.bytes().await?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_PLUGIN_MEDIA_SIZE {
@@ -177,7 +176,7 @@ pub async fn put_media(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
     // gives 503.
     let store_id = match router
         .put_new(
-            crate::storage::StorageClass::PluginMedia,
+            crate::ledger::Charge::Member(door),
             &crate::storage::plugin_media_key(&room_id, &blob_id),
             bytes,
             "application/octet-stream",
@@ -197,6 +196,15 @@ pub async fn put_media(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         crate::usage::media_added(&db, &user_id, size as i64).await;
         crate::usage::count_bump(&db, "upload_bytes", size as i64).await;
         crate::usage::count_bump(&db, "upload_count", 1).await;
+    } else if existing_size(&db, &room_id, &blob_id).await?.is_none() {
+        // No row back and none stored: the ledger refused it (an upload racing this one took
+        // the room). The blob just written has nothing to name it, so it goes to the tombstones.
+        crate::storage::maint::insert_orphans(
+            &db,
+            &[(store_id, crate::storage::plugin_media_key(&room_id, &blob_id), size as i64)],
+        )
+        .await;
+        return crate::ledger::refused(&db, &user_id, door.class(), size as i64).await.response();
     }
     let mut body = serde_json::json!({ "id": blob_id, "size": size });
     if let Some((bytes, objects)) = held {
@@ -307,9 +315,19 @@ async fn existing_size(db: &D1Database, room_id: &str, blob_id: &str) -> Result<
     Ok(row.map(|r| r.size_bytes))
 }
 
+/// The meta row, written only while the uploader's ledger has room for it (`ledger.rs`, class
+/// `apps`: the member's ceiling and its apps part, in the same statement). Binds: room, id,
+/// uploader, size, store, created_at.
+pub(crate) const INSERT_META_SQL: &str = concat!(
+    "INSERT INTO plugin_media_objects (room_id, blob_id, uploader_id, size_bytes, store_id, created_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE ",
+    crate::ledger::fits_sql!(Apps, "?3", "?4"),
+    " ON CONFLICT(room_id, blob_id) DO NOTHING RETURNING blob_id"
+);
+
 /// Write the meta row; returns whether it was ACTUALLY inserted. `ON CONFLICT DO NOTHING
 /// RETURNING` gives race-safe double-count protection: the losing isolate gets 0 rows back and
-/// SKIPS the counter bump.
+/// SKIPS the counter bump. No row back and none stored = the ledger refused it.
 async fn insert_meta(
     db: &D1Database,
     room_id: &str,
@@ -325,12 +343,7 @@ async fn insert_meta(
     }
     let now = now_secs() as i64;
     let res = db
-        .prepare(
-            "INSERT INTO plugin_media_objects (room_id, blob_id, uploader_id, size_bytes, store_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(room_id, blob_id) DO NOTHING \
-             RETURNING blob_id",
-        )
+        .prepare(INSERT_META_SQL)
         .bind(&[
             d1_text(room_id),
             d1_text(blob_id),

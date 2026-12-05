@@ -17,6 +17,9 @@ fn every_statement_prepares_on_the_real_schema() {
         SQL_INSERT_SESSION,
         SQL_SESSION,
         SQL_CALL_SESSIONS,
+        SQL_RETIRE_OLD,
+        SQL_CALL_OTHERS,
+        SQL_SET_FLOOR,
         SQL_ADD_USAGE,
         SQL_ADD_ROOM_USAGE,
         SQL_SET_WARNED,
@@ -71,7 +74,7 @@ fn a_session_is_found_listed_with_its_call_and_pruned() {
 
     let mut stmt = db.prepare(SQL_CALL_SESSIONS).unwrap();
     let mut ids: Vec<String> = stmt
-        .query_map(params!["r1", "c1"], |r| r.get(0))
+        .query_map(params!["r1", "c1", "u3"], |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -153,8 +156,103 @@ fn a_members_sessions_are_counted_and_bounded_before_cloudflare_is_asked() {
     let start = src.find("pub async fn new_session(").unwrap();
     let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
     let cf = body.find("cf::new_session(").expect("the Cloudflare call");
-    for gate in ["admit_env(", "SQL_USER_SESSIONS_SINCE", "session_within_bound("] {
+    for gate in ["user_limit::admit_or_refuse(", "SQL_USER_SESSIONS_SINCE", "session_within_bound("] {
         assert!(body.find(gate).unwrap_or_else(|| panic!("{gate} missing")) < cf, "{gate} after Cloudflare");
     }
-    assert!(body.find("member(").unwrap() < body.find("admit_env(").unwrap(), "keyed by the member, so after the check");
+    assert!(!body.contains("ratelimit::"), "the pace is exact, never the KV brake that fails open");
+    assert!(
+        body.find("member(").unwrap() < body.find("user_limit::admit_or_refuse(").unwrap(),
+        "keyed by the member, so after the check"
+    );
+}
+
+/// Audit 2026-12-05, SFU (a)–(c): a member pulls only OTHER members' open sessions, keeps at most
+/// two open sessions of their own in one call, and a call refuses a newcomer past `MAX_VIDEO`.
+#[test]
+fn a_member_never_pulls_their_own_sessions_nor_a_closed_one() {
+    let db = db();
+    db.execute(SQL_INSERT_SESSION, params!["mine", "r1", "c1", "mallory", 1_000]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["bob", "r1", "c1", "bob", 1_000]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["bob-old", "r1", "c1", "bob", 900]).unwrap();
+    db.execute("UPDATE sfu_sessions SET closed_at = 1000 WHERE session_id = 'bob-old'", []).unwrap();
+    let mut stmt = db.prepare(SQL_CALL_SESSIONS).unwrap();
+    let ids: Vec<String> =
+        stmt.query_map(params!["r1", "c1", "mallory"], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(ids, ["bob"], "not my own session (no relay loop on my own uplink), not a closed one");
+}
+
+#[test]
+fn opening_a_third_session_in_a_call_closes_the_oldest() {
+    let db = db();
+    let retire = |now: i64| {
+        db.execute(SQL_RETIRE_OLD, params![now, "u1", "r1", "c1", policy::OPEN_SESSIONS_PER_CALL]).unwrap()
+    };
+    for (i, sid) in ["a", "b", "c", "d"].iter().enumerate() {
+        db.execute(SQL_INSERT_SESSION, params![sid, "r1", "c1", "u1", 1_000 + i as i64]).unwrap();
+        retire(1_000 + i as i64);
+    }
+    db.execute(SQL_INSERT_SESSION, params!["other-call", "r1", "c2", "u1", 900]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["bob", "r1", "c1", "u2", 900]).unwrap();
+    retire(2_000);
+    let open: Vec<String> = db
+        .prepare("SELECT session_id FROM sfu_sessions WHERE closed_at IS NULL ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(open, ["bob", "c", "d", "other-call"], "the newest two of mine in this call; others untouched");
+    let closed_at: Option<i64> =
+        db.query_row("SELECT closed_at FROM sfu_sessions WHERE session_id='a'", [], |r| r.get(0)).unwrap();
+    assert_eq!(closed_at, Some(1_002), "closed when the third opened, never moved again");
+}
+
+#[test]
+fn a_call_counts_the_other_people_in_it_now() {
+    let db = db();
+    let others = |caller: &str, since: i64| -> i64 {
+        db.query_row(SQL_CALL_OTHERS, params!["r1", "c1", caller, since], |r| r.get(0)).unwrap()
+    };
+    for i in 0..3 {
+        db.execute(SQL_INSERT_SESSION, params![format!("b{i}"), "r1", "c1", "bob", 1_000 + i]).unwrap();
+    }
+    db.execute(SQL_INSERT_SESSION, params!["e", "r1", "c1", "eve", 1_000]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["gone", "r1", "c1", "old", 100]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["m", "r1", "c1", "mallory", 1_000]).unwrap();
+    db.execute(SQL_INSERT_SESSION, params!["x", "r1", "c9", "zed", 1_000]).unwrap();
+    assert_eq!(others("mallory", 500), 2, "people, not sessions; not me; not a stale one; not another call");
+    db.execute(SQL_TOUCH_REPORT, params![1_200, "gone"]).unwrap();
+    assert_eq!(others("mallory", 500), 3, "a session that reported lately is in the call");
+    db.execute("UPDATE sfu_sessions SET closed_at = 1300 WHERE session_id = 'e'", []).unwrap();
+    assert_eq!(others("mallory", 500), 2, "a closed session is nobody");
+    assert!(policy::call_has_room(policy::MAX_VIDEO as i64 - 1));
+    assert!(!policy::call_has_room(policy::MAX_VIDEO as i64));
+
+    let src = include_str!("mod.rs");
+    let start = src.find("pub async fn new_session(").unwrap();
+    let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+    let cf = body.find("cf::new_session(").unwrap();
+    for gate in ["SQL_CALL_OTHERS", "call_has_room("] {
+        assert!(body.find(gate).unwrap_or_else(|| panic!("{gate} missing")) < cf, "{gate} after Cloudflare");
+    }
+    assert!(body.find("SQL_RETIRE_OLD").unwrap() > cf, "the old side closes only once the new one exists");
+}
+
+/// The floor ledger moves only over the state it was read in: two concurrent calls on one session
+/// cannot both write, so a pull is never lost and no interval is charged twice.
+#[test]
+fn the_floor_ledger_moves_only_over_what_was_read() {
+    let db = db();
+    db.execute(SQL_INSERT_SESSION, params!["s1", "r1", "c1", "u1", 1_000]).unwrap();
+    let set = |json: Option<&str>, at: i64, bytes: i64, was: (Option<i64>, Option<&str>, Option<i64>)| -> bool {
+        db.query_row(SQL_SET_FLOOR, params![json, at, bytes, "s1", was.0, was.1, was.2], |_| Ok(()))
+            .is_ok()
+    };
+    assert!(set(Some(r#"{"1":"h"}"#), 1_010, 0, (None, None, None)), "the first write over the empty ledger");
+    assert!(!set(Some(r#"{"2":"l"}"#), 1_011, 0, (None, None, None)), "a racer that read the empty ledger loses");
+    assert!(set(None, 1_020, 937_500, (Some(1_010), Some(r#"{"1":"h"}"#), Some(0))));
+    let (json, at, bytes): (Option<String>, i64, i64) = db
+        .query_row(SQL_SESSION, params!["s1"], |r| Ok((r.get(6)?, r.get(7)?, r.get(8)?)))
+        .unwrap();
+    assert_eq!((json, at, bytes), (None, 1_020, 937_500));
 }

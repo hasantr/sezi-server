@@ -29,7 +29,9 @@ fn the_room_ring_flag_is_read_at_both_doors() {
     assert!(!ws_send_room_ring(&json!({ "type": "send", "urgent": true })));
     assert!(!ws_send_room_ring(&json!({ "type": "send", "room_ring": "true" })));
     let ws = include_str!("ws.rs");
-    assert!(ws.contains(concat!("decision.wake(ws_send_wake(&value), ", "ws_send_room_ring(&value))")));
+    // The ask is `ws_send_wake`, capped for urgent sends (`urgent_wake.rs`) before the decision.
+    assert!(ws.contains("let asked = ws_send_wake(&value);"));
+    assert!(ws.contains(concat!("decision.wake(asked, ", "ws_send_room_ring(&value))")));
     let http = include_str!("../handlers.rs");
     assert!(http.contains(concat!("decision.wake(wake, ", "body.room_ring)")));
 }

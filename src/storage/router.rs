@@ -197,14 +197,18 @@ impl StorageRouter {
     /// quota); every attempt failed the PUT → `AllFailed` (→ 503); no active backend →
     /// `NoActive`. With a lone r2-primary (max_bytes NULL) this is just "write to the first
     /// backend". The one class-specific rule is the library pin (`pinned_only`).
+    ///
+    /// `charge` says who the bytes are charged to (`ledger.rs`): no blob reaches a store without
+    /// naming its member door, the server's own use, or a move. Its placement is derived from it.
     pub async fn put_new(
         &self,
-        class: StorageClass,
+        charge: crate::ledger::Charge,
         key: &str,
         bytes: Vec<u8>,
         content_type: &str,
     ) -> std::result::Result<String, PlacementError> {
         let size = bytes.len() as i64;
+        let class = charge.placement();
         let plan = classify_placement(self.slots(), size, pinned_only(&class, self.library_pinned));
         let candidates = match plan {
             Placement::Candidates(idxs) => idxs,
@@ -236,12 +240,13 @@ impl StorageRouter {
     /// the operator uploads by hand and can simply upload again.
     pub async fn put_once(
         &self,
-        class: StorageClass,
+        charge: crate::ledger::Charge,
         key: &str,
         bytes: Vec<u8>,
         content_type: &str,
     ) -> std::result::Result<String, PlacementError> {
         let size = bytes.len() as i64;
+        let class = charge.placement();
         let plan = classify_placement(self.slots(), size, pinned_only(&class, self.library_pinned));
         let idx = match plan {
             Placement::Candidates(idxs) => idxs[0],

@@ -1,153 +1,102 @@
-//! Quota **phase 1a** — upload storage quota ENFORCEMENT, reading the shadow
-//! counters introduced in 0022.
+//! Upload storage quota ENFORCEMENT at the doors that take a member's bytes: the SERVER total
+//! (`server_settings.max_storage_bytes` against the `server_stats` counter) and, through the
+//! storage ledger (`ledger.rs`), the MEMBER's ceiling across every class.
 //!
-//! **FAIL-OPEN discipline:** if a cap or a counter CANNOT be read (DB error, missing
-//! row, migration not applied) traffic is NOT cut off. An upload is rejected ONLY
-//! when a cap is actually set (non-null) and `used + size > cap`. A NULL cap means
-//! unlimited, so no existing server gets a surprise outage until its owner sets a
-//! cap. The server stays DUMB and E2E-blind: only size metadata (content-length) is
-//! counted, never content.
+//! **FAIL-OPEN discipline** for this pre-check: if a cap or a usage CANNOT be read (DB error,
+//! missing row, migration not applied) nothing is refused here. A NULL server cap means unlimited.
+//! The member's ceiling is never unlimited (the ledger's default applies when the owner set none),
+//! and it is held atomically by the door's own row INSERT (`ledger::fits_sql!`), which does not
+//! fail open. The server stays DUMB and E2E-blind: only sizes are counted, never content.
 
-use crate::d1util::d1_text;
+use crate::ledger::{Class, Refusal};
 use serde::Deserialize;
 use worker::*;
 
-/// The upload quota decision — PURE and testable (no DB). A `None` cap means
-/// unlimited. Overflow is `used + size > cap`, so an exact fit is ALLOWED (`>`, not
-/// `>=`). Returns the scope that rejected the upload — server total is checked before
-/// per-user — or `None` to allow it.
-pub fn decide_upload(
-    server_used: i64,
-    user_used: i64,
-    size: i64,
-    max_server: Option<i64>,
-    max_user: Option<i64>,
-) -> Option<&'static str> {
-    if let Some(cap) = max_server {
-        if server_used + size > cap {
-            return Some("server_storage");
+/// A member's ceiling when the owner set none (the ledger's default, every class together).
+pub const DEFAULT_USER_STORAGE_BYTES: i64 = crate::ledger::DEFAULT_MEMBER_BYTES;
+
+/// The ceiling in force for every member who has none of their own: the owner's
+/// `max_user_storage_bytes`, else the default. What `/capabilities` announces.
+pub fn effective_user_cap(owner: Option<i64>) -> i64 {
+    owner.unwrap_or(DEFAULT_USER_STORAGE_BYTES)
+}
+
+/// The server's cap and usage. No binds. The usage is read only when the cap is set.
+pub(crate) const CHECK_SERVER_SQL: &str = "SELECT s.max_storage_bytes AS max_storage_bytes, \
+     CASE WHEN s.max_storage_bytes IS NULL THEN 0 ELSE \
+       COALESCE((SELECT media_bytes FROM server_stats WHERE id = 1), 0) END AS server_used \
+     FROM server_settings s WHERE s.id = 1 LIMIT 1";
+
+/// The server half of an upload decision — PURE. A `None` cap means unlimited; an exact fit is
+/// allowed (`>`, not `>=`).
+pub fn server_full(server_used: i64, size: i64, max_server: Option<i64>) -> bool {
+    max_server.is_some_and(|cap| server_used.saturating_add(size) > cap)
+}
+
+/// Why an upload was refused before its body was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The server's total is full.
+    Server,
+    /// The member's ceiling (or its apps part) is.
+    Member(Refusal),
+}
+
+impl Refused {
+    /// `429 {"error":"quota_exceeded","scope":"server_storage"}`, or the ledger's member refusal.
+    pub fn response(&self) -> Result<Response> {
+        match self {
+            Refused::Server => Ok(Response::from_json(&serde_json::json!({
+                "error": "quota_exceeded",
+                "scope": "server_storage",
+            }))?
+            .with_status(429)),
+            Refused::Member(r) => r.response(),
         }
     }
-    if let Some(cap) = max_user {
-        if user_used + size > cap {
-            return Some("user_storage");
-        }
-    }
-    None
 }
 
 #[derive(Deserialize)]
-struct CapsRow {
+struct ServerRow {
     max_storage_bytes: Option<i64>,
-    max_user_storage_bytes: Option<i64>,
+    server_used: i64,
 }
 
-#[derive(Deserialize)]
-struct ServerBytesRow {
-    media_bytes: i64,
-}
-
-#[derive(Deserialize)]
-struct UserBytesRow {
-    bytes: i64,
-}
-
-/// Pre-upload quota check — reads the caps and counters from D1 and delegates the
-/// decision to `decide_upload`. Every read is fail-open: a failing cap SELECT or a
-/// missing row means the cap is unknown → allow; a failing counter read means 0
-/// (rejecting is still correct if size alone exceeds the cap, since size is known
-/// exactly from content-length). When both caps are NULL the counters are NEVER read
-/// — the fast path on a default install costs exactly one extra SELECT per upload.
-pub async fn check_upload(db: &D1Database, uploader_id: &str, size: i64) -> Option<&'static str> {
-    let caps = match db
-        .prepare(
-            "SELECT max_storage_bytes, max_user_storage_bytes \
-             FROM server_settings WHERE id = 1 LIMIT 1",
-        )
-        .first::<CapsRow>(None)
-        .await
-    {
-        Ok(Some(row)) => row,
-        // Missing row / DB error / 0023 not applied → cap unknown → allow.
-        _ => return None,
+/// Pre-upload check: the server total first, then the member's ceiling for a charge of `size`
+/// bytes of `class`. Fail-open on a read error.
+pub async fn check_upload(db: &D1Database, uploader_id: &str, class: Class, size: i64) -> Option<Refused> {
+    let server = match db.prepare(CHECK_SERVER_SQL).first::<ServerRow>(None).await {
+        Ok(Some(row)) => server_full(row.server_used, size, row.max_storage_bytes),
+        _ => false,
     };
-    if caps.max_storage_bytes.is_none() && caps.max_user_storage_bytes.is_none() {
-        return None; // fast path: no cap set → no need to read counters
+    if server {
+        return Some(Refused::Server);
     }
-
-    // A counter is read only when its cap is set (no pointless D1 queries);
-    // decide_upload ignores the counter for a None cap anyway, so 0 is harmless.
-    let server_used = if caps.max_storage_bytes.is_some() {
-        db.prepare("SELECT media_bytes FROM server_stats WHERE id = 1 LIMIT 1")
-            .first::<ServerBytesRow>(None)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.media_bytes)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let user_used = if caps.max_user_storage_bytes.is_some() {
-        match db
-            .prepare("SELECT bytes FROM user_storage WHERE user_id = ? LIMIT 1")
-            .bind(&[d1_text(uploader_id)])
-        {
-            Ok(stmt) => stmt
-                .first::<UserBytesRow>(None)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.bytes)
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
-    };
-
-    decide_upload(
-        server_used,
-        user_used,
-        size,
-        caps.max_storage_bytes,
-        caps.max_user_storage_bytes,
-    )
+    crate::ledger::refusal(db, uploader_id, class, size).await.map(Refused::Member)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decide_upload;
+    use super::server_full;
 
     #[test]
     fn under_the_cap_is_allowed() {
-        assert_eq!(decide_upload(100, 50, 10, Some(200), Some(100)), None);
+        assert!(!server_full(100, 10, Some(200)));
     }
 
     #[test]
     fn a_server_overage_is_rejected() {
-        assert_eq!(
-            decide_upload(195, 0, 10, Some(200), None),
-            Some("server_storage")
-        );
-    }
-
-    #[test]
-    fn a_user_overage_is_rejected() {
-        assert_eq!(
-            decide_upload(0, 95, 10, Some(1000), Some(100)),
-            Some("user_storage")
-        );
+        assert!(server_full(195, 10, Some(200)));
     }
 
     #[test]
     fn a_null_cap_is_unlimited() {
-        assert_eq!(decide_upload(1 << 52, 1 << 52, 1 << 40, None, None), None);
+        assert!(!server_full(1 << 52, 1 << 40, None));
     }
 
     #[test]
     fn exactly_at_the_limit_still_fits() {
-        // used + size == cap → ALLOWED (the comparison is `>`, not `>=`).
-        assert_eq!(decide_upload(190, 90, 10, Some(200), Some(100)), None);
+        assert!(!server_full(190, 10, Some(200)));
+        assert!(server_full(i64::MAX - 1, 2, Some(i64::MAX - 1)), "no overflow past the top");
     }
 }

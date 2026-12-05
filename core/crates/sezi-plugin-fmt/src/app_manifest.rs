@@ -176,11 +176,16 @@ pub enum Capability {
     /// `library.list`, `ui.playLibrary` — the room's library, read only: what is in it and
     /// playing an item in Sezi's own player. The bytes never reach the app (2026-11-22).
     Library,
+    /// `ai.declare`, `ai.context` — working with AI through Sezi's own panel: when the person
+    /// asks there, the app may hand over its content as that question's context, and takes back
+    /// the answer the person chose to hand it. The app never gets the model, the key or the
+    /// conversation, and cannot start a request (2026-12-05).
+    Ai,
 }
 
 impl Capability {
     /// Every capability this reader knows, in name order of the contract's table.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 8] = [
         Capability::Roster,
         Capability::Media,
         Capability::Video,
@@ -188,6 +193,7 @@ impl Capability {
         Capability::LinkMeta,
         Capability::VideoThumb,
         Capability::Library,
+        Capability::Ai,
     ];
 
     /// The name it is granted, consented and refused under.
@@ -200,6 +206,7 @@ impl Capability {
             Capability::LinkMeta => "external.linkMeta",
             Capability::VideoThumb => "external.videoThumb",
             Capability::Library => "library",
+            Capability::Ai => "ai",
         }
     }
 }
@@ -217,6 +224,7 @@ pub struct Capabilities {
     pub link_meta: bool,
     pub video_thumb: bool,
     pub library: bool,
+    pub ai: bool,
     /// Capability names this reader does not know: parsed, never granted (module doc).
     pub unknown: BTreeSet<String>,
 }
@@ -232,6 +240,7 @@ impl Capabilities {
             Capability::LinkMeta => self.link_meta,
             Capability::VideoThumb => self.video_thumb,
             Capability::Library => self.library,
+            Capability::Ai => self.ai,
         }
     }
 
@@ -514,6 +523,7 @@ fn parse_capabilities(v: Option<&Value>) -> Result<Capabilities, &'static str> {
             "media" => caps.media = flag(Some(value), BAD_CAPABILITY)?,
             "video" => caps.video = flag(Some(value), BAD_CAPABILITY)?,
             "library" => caps.library = flag(Some(value), BAD_CAPABILITY)?,
+            "ai" => caps.ai = flag(Some(value), BAD_CAPABILITY)?,
             "network" => {
                 let n = value.as_object().ok_or(BAD_CAPABILITY)?;
                 let list = n.get("origins").and_then(Value::as_array).ok_or(BAD_CAPABILITY)?;

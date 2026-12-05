@@ -199,4 +199,7 @@ pub(super) const MIGRATIONS: &[(&str, &str)] = &[
     ("0062_drive_spaces", include_str!("../migrations/0062_drive_spaces.sql")),
     ("0063_room_library_disk", include_str!("../migrations/0063_room_library_disk.sql")),
     ("0064_bot_commands", include_str!("../migrations/0064_bot_commands.sql")),
+    ("0065_sfu_session_bounds", include_str!("../migrations/0065_sfu_session_bounds.sql")),
+    ("0066_library_uploader_index", include_str!("../migrations/0066_library_uploader_index.sql")),
+    ("0067_storage_ledger", include_str!("../migrations/0067_storage_ledger.sql")),
 ];

@@ -24,6 +24,9 @@ ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 sha2 = "0.11"
 pbkdf2 = { version = "0.13", default-features = false }
 hmac = "0.13"
+# The owner's own TURN server (`turn_own.rs`): coturn's REST-API credential is
+# base64(HMAC-SHA1(shared secret, "<expiry>:<user>")) — SHA-1 is the protocol's, not a choice.
+sha1 = { version = "0.11", default-features = false }
 # device_id türetimi (core ile parite: hex(blake3(ed_pub)[..8])). no_std/portable
 # (wasm32 SIMD-yok fallback) — default-features kapalı.
 blake3 = { version = "1", default-features = false }

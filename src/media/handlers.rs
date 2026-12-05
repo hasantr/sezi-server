@@ -24,17 +24,11 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
 
     // Per-user upload rate-limit: a steady stream of 50MB uploads runs up the R2 storage and CF
     // egress bill, and media has no budget guard like turn.rs. 60 per 5 min sits far above
-    // legitimate sharing while cutting off automated abuse. The KV binding is OPTIONAL, and with
-    // none `check_rate_limit_env` fails open.
-    if !crate::ratelimit::check_rate_limit_env(
-        &ctx.env,
-        &format!("media:upload:{user_id}"),
-        60,
-        5 * 60,
-    )
-    .await
-    {
-        return json_err(429, "rate_limited");
+    // legitimate sharing while cutting off automated abuse. Counted exactly in the uploader's own
+    // inbox (`crate::user_limit`); never fails open.
+    let check = crate::user_limit::Check::new(format!("media:upload:{user_id}"), 60, 5 * 60);
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &user_id, &[check]).await {
+        return Ok(resp);
     }
 
     let size_str = req.headers().get("content-length").ok().flatten();
@@ -44,14 +38,13 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
         None => return json_err(411, "content_length_required"),
     };
 
-    // Quota ENFORCEMENT: 429 when the owner set a cap and used+size exceeds it. FAIL-OPEN — an
-    // unreadable cap or counter never rejects (quota.rs), and a NULL cap means unlimited. Checked
-    // BEFORE the body is buffered: no point holding 50MiB we are about to reject.
+    // Quota: the server total and the member's ledger (`ledger.rs`, class `chat`), checked
+    // BEFORE the body is buffered — no point holding 50 MiB we are about to reject. The member's
+    // ceiling is held again, atomically, by the row's INSERT (`store_blob.rs`).
     let db = ctx.env.d1("DB")?;
-    if let Some(scope) = crate::quota::check_upload(&db, &user_id, size as i64).await {
-        let resp =
-            Response::from_json(&serde_json::json!({ "error": "quota_exceeded", "scope": scope }))?;
-        return Ok(resp.with_status(429));
+    let door = crate::ledger::Door::Media;
+    if let Some(refused) = crate::quota::check_upload(&db, &user_id, door.class(), size as i64).await {
+        return refused.response();
     }
 
     let content_type = req
@@ -78,7 +71,7 @@ pub async fn upload(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     let bytes = req.bytes().await?;
 
     let scope = scope_kind.as_deref().zip(scope_id.as_deref());
-    let id = match super::store_blob::store_media_blob(&ctx.env, &db, &router, &user_id, scope, bytes, &content_type).await? {
+    let id = match super::store_blob::store_media_blob(&ctx.env, &db, &router, door, &user_id, scope, bytes, &content_type).await? {
         Ok(id) => id,
         Err(refused) => return Ok(refused),
     };

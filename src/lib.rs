@@ -22,12 +22,15 @@ mod groups;
 mod instrument_pack;
 mod invite_page;
 mod keys;
+mod ledger;
+mod ledger_routes;
 mod maintenance;
 mod media;
 mod membership;
 mod messages;
 mod page_cursor;
 mod plugin_allowlist;
+mod ai_policy;
 mod app_catalog;
 mod app_catalog_flow;
 mod plugin_blob;
@@ -54,7 +57,9 @@ mod template_tests;
 #[cfg(test)]
 mod test_schema;
 mod turn;
+mod turn_own;
 mod usage;
+mod user_limit;
 mod utils;
 mod welcome;
 mod privacy;
@@ -229,6 +234,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         // Per-group library usage (admin/owner): sizes, counts and dates — never content, which
         // the server does not have. Paged, largest first.
         .get_async("/admin/library", admin::library::usage)
+        // Who used what, per member (admin/owner): storage, devices, groups owned, SFU sessions,
+        // TURN — never anything about conversations. See admin/member_usage.rs.
+        .get_async("/admin/usage/members", admin::member_usage::list)
+        .get_async("/admin/usage/members/:id", admin::member_usage::one)
+        // The storage ledger (`ledger.rs`): a member's own use by class, and the owner's ceiling
+        // for one member.
+        .get_async("/storage/me", ledger_routes::mine)
+        .put_async("/admin/users/:id/storage", ledger_routes::set_member_ceiling)
         // Shorten the library retention: preview (admin), then apply on an explicit confirm
         // (owner). Deletion itself happens at the nightly sweep. See admin/library_retention.rs.
         .get_async(
@@ -252,6 +265,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .put_async("/admin/plugin-policy/mode", admin::plugin_allowlist::set_mode)
         .post_async("/admin/plugin-allowlist", admin::plugin_allowlist::add_row)
         .delete_async("/admin/plugin-allowlist/:id", admin::plugin_allowlist::remove_row)
+        // Whether the owner forbids AI on this server's content (`ai_policy.rs`): a word the
+        // members' apps keep, not something the relay enforces. GET = admin, PUT = owner.
+        .get_async("/admin/ai-policy", admin::ai_policy::get_ai_policy)
+        .put_async("/admin/ai-policy", admin::ai_policy::set_ai_policy)
         // The server's app catalog (`app_catalog.rs`, Wave C5): every member lists and fetches,
         // the owner adds and removes.
         .get_async("/apps/catalog", admin::app_catalog::list)

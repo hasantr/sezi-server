@@ -56,10 +56,10 @@ pub const MAX_RECEIVE_BITS_PER_SEC: i64 = 60_000_000;
 /// claim an hour at full rate when it comes back.
 pub const MAX_REPORT_GAP_SECS: i64 = 300;
 
-/// Sessions one member may open per [`SESSION_WINDOW_SECS`] — the KV brake in front of
-/// Cloudflare (`ratelimit::admit_env`, fails open). A join is one; a link that never comes back
-/// from an ICE restart opens one more (`group_call_sfu_recovery.dart`).
-pub const SESSIONS_PER_WINDOW: usize = 20;
+/// Sessions one member may open per [`SESSION_WINDOW_SECS`] — the exact pace in front of
+/// Cloudflare (`crate::user_limit`, counted in the member's own inbox). A join is one; a link that
+/// never comes back from an ICE restart opens one more (`group_call_sfu_recovery.dart`).
+pub const SESSIONS_PER_WINDOW: u64 = 20;
 pub const SESSION_WINDOW_SECS: u64 = 300;
 
 /// Sessions one member may open in the day `sfu_sessions` keeps them: the BOUND, counted in D1,
@@ -67,9 +67,21 @@ pub const SESSION_WINDOW_SECS: u64 = 300;
 /// could open sessions on the owner's Cloudflare app as fast as the relay answered (audit note 1.3).
 pub const MAX_SESSIONS_PER_DAY: i64 = 200;
 
-/// The KV key of a member's session brake.
+/// The key of a member's session pace.
 pub fn session_rate_key(user_id: &str) -> String {
     format!("sfu:session:{user_id}")
+}
+
+/// Open sessions one member keeps in one call: the side in use and the one a recovery's new side
+/// replaces while it connects (`group_call_sfu_recovery.dart`). A third closes the oldest at the
+/// relay (`SQL_RETIRE_OLD`) — until 2026-12-05 a member could keep two hundred open in one call,
+/// each pulling every track.
+pub const OPEN_SESSIONS_PER_CALL: i64 = 2;
+
+/// May a member join a call that `others` other people are in now? A call through the SFU holds
+/// [`MAX_VIDEO`] people — the figure `/calls/sfu/status` announces and the app keeps to.
+pub fn call_has_room(others: i64) -> bool {
+    others < MAX_VIDEO as i64
 }
 
 /// May a member who opened `opened` sessions in the last day open another?

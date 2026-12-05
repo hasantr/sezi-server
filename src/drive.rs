@@ -8,6 +8,10 @@
 //! type. Its `groups.name` is the constant [`SPACE_NAME`] for the same reason — a group's name is
 //! plaintext here.
 //!
+//! The personal room is also where a member's CHAT WITH THEMSELVES lives (2026-12-05): its lines are
+//! ordinary Megolm room lines with nobody to fan out to, so the relay does nothing new for it but
+//! make the room on a server with no store too and announce `features.own_chat`.
+//!
 //! Phase 1 has one kind of space, a member's PERSONAL drive (`'drive_personal'`): one per member
 //! per server, made on demand by `PUT /drive/personal`, never listed to an app that does not ask
 //! for it (`GET /groups?kinds=all`), never given another member, a bot, a role change, a join
@@ -17,7 +21,6 @@
 use crate::d1util::{d1_int, d1_text};
 use crate::groups::require_live_device_auth;
 use crate::respond::json_err;
-use crate::storage::StorageRouter;
 use crate::utils::now_secs;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -94,18 +97,19 @@ pub(crate) async fn refuse_personal(db: &D1Database, group_id: &str) -> Option<R
 }
 
 /// `PUT /drive/personal` → `200 {"id", "created"}`: the caller's personal space, made if it did not
-/// exist. Idempotent. `503 media_not_configured` on a server with no store: a drive whose files
-/// cannot be stored is not offered (the `features.drive` announcement says the same).
+/// exist. Idempotent.
+///
+/// Made on a server with no file store too (until 2026-12-05 that was `503 media_not_configured`):
+/// the room is also where a member's chat with themselves lives (`features.own_chat`; the core's
+/// `kernel/drive/own_chat.rs`), which needs no store. Whether it is a DRIVE is still
+/// `features.drive`, and an upload into a room of a server with no store is refused where every
+/// upload is (`/room-library`, `/media`).
 pub async fn put_personal(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let user_id = match require_live_device_auth(&req, &ctx.env).await {
         Ok(uid) => uid,
         Err(resp) => return Ok(resp),
     };
     let db = ctx.env.d1("DB")?;
-    let router = StorageRouter::from_env(&ctx.env).await?;
-    if !router.any_available() {
-        return json_err(503, "media_not_configured");
-    }
     let now = now_secs() as i64;
     let fresh = Uuid::new_v4().to_string();
     db.batch(vec![

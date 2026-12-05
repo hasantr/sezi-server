@@ -46,10 +46,13 @@ pub async fn bundle(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     // refetches. Enforced in prod only, so field testing is unthrottled; a missing ENV var reads
     // as "prod" (fail-secure).
     let env_name = crate::utils::var_or(&ctx.env, "ENV", "prod");
-    if env_name == "prod"
-        && !check_rate_limit_env(&ctx.env, &format!("bundle:fetch:{caller}"), 60, 60).await
-    {
-        return json_err(429, "rate_limited");
+    // Counted exactly in the caller's own inbox (`crate::user_limit`): each fetch spends a one-time
+    // key of SOMEONE ELSE, so a limit that could fail open was no protection for them.
+    if env_name == "prod" {
+        let check = crate::user_limit::Check::new(format!("bundle:fetch:{caller}"), 60, 60);
+        if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &caller, &[check]).await {
+            return Ok(resp);
+        }
     }
     let target_id = match ctx.param("user_id") {
         Some(s) => s.clone(),

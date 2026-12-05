@@ -21,8 +21,15 @@ use worker::{console_log, kv::KvStore, Env, Result};
 /// byte budget per room (`plugin_log_budget.rs`, `plugin_media::MAX_BYTES_PER_MEMBER_PER_ROOM`;
 /// review 2026-11 H10, which proposed failing closed for writes here instead — the budgets bound
 /// what an app can leave behind whether or not this binding exists, and cost no endpoint).
+///
+/// **Since the audit of 2026-12-05 no limit that protects SOMEONE ELSE is counted here.** A
+/// member's sends and read receipts, the group fan-out's weight, media and library uploads, the
+/// SFU's session pace, the TURN share, bundle fetches and contact requests and QR offers are
+/// counted exactly in the member's own inbox (`crate::user_limit`), which fails closed; what is
+/// left here paces a caller's own reads and their own rare writes, where a brake is all that is
+/// wanted, and the door's per-address limits (whose BOUND is `door_bucket` in D1).
 pub async fn check_rate_limit_env(env: &Env, key: &str, max_hits: usize, window_sec: u64) -> bool {
-    check_rate_limit_weighted_env(env, key, max_hits, window_sec, 1).await
+    admit_weighted_env(env, key, max_hits, window_sec, 1).await == Admission::Allowed
 }
 
 /// What a sliding-window check decided — and, when it said no, how long the caller has to wait.
@@ -225,17 +232,6 @@ pub(crate) fn client_ip(req: &worker::Request, env: &Env) -> String {
 /// open exactly as the bool form does.
 pub async fn admit_env(env: &Env, key: &str, max_hits: usize, window_sec: u64) -> Admission {
     admit_weighted_env(env, key, max_hits, window_sec, 1).await
-}
-
-/// Weighted variant of [check_rate_limit_env] (used by the M12 fan-out guard).
-pub async fn check_rate_limit_weighted_env(
-    env: &Env,
-    key: &str,
-    max_hits: usize,
-    window_sec: u64,
-    weight: usize,
-) -> bool {
-    admit_weighted_env(env, key, max_hits, window_sec, weight).await == Admission::Allowed
 }
 
 async fn admit_weighted_env(

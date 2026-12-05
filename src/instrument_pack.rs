@@ -27,7 +27,8 @@ use crate::auth::middleware::{require_active_auth, require_owner};
 use crate::d1util::{d1_int, d1_text};
 use crate::ratelimit::check_rate_limit_env;
 use crate::respond::{json_err, json_err_msg, no_content};
-use crate::storage::{instrument_pack_key, placement_err_response, StorageClass, StorageRouter};
+use crate::ledger::{Charge, ServerOwn};
+use crate::storage::{instrument_pack_key, placement_err_response, StorageRouter};
 use crate::utils::now_ms;
 use serde::Deserialize;
 use worker::*;
@@ -242,7 +243,7 @@ pub async fn put_pack(mut req: Request, ctx: RouteContext<()>) -> Result<Respons
 
     let store_id = match router
         .put_once(
-            StorageClass::Media,
+            Charge::Server(ServerOwn::InstrumentPack),
             &instrument_pack_key(&hash),
             bytes,
             PACK_CONTENT_TYPE,

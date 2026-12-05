@@ -39,6 +39,9 @@ impl InnerMessage {
             | InnerMessage::PluginRecord { room: Some(_), .. }
             | InnerMessage::PluginInstall { room: Some(_), .. }
             | InnerMessage::Activity { scope: ActivityWireScope::Room { .. }, .. } => true,
+            // The keys of a member's own disk: worse than any one room's secret, and only ever
+            // for my own devices.
+            InnerMessage::OwnDiskShare { .. } => true,
             InnerMessage::ActivityBatch { events } => {
                 events.iter().any(|e| e.scope.room_id().is_some())
             }
@@ -163,6 +166,7 @@ impl InnerMessage {
             | InnerMessage::OwnFileOffer { .. }
             | InnerMessage::EscrowCopy { .. }
             | InnerMessage::TakeoverNotice { .. }
+            | InnerMessage::OwnDiskShare { .. }
             | InnerMessage::HistoryPageRequest { .. }
             | InnerMessage::HistoryPageAnswer { .. }
             // Judged once fetched (`kernel/indirect/receive.rs`).

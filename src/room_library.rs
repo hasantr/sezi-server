@@ -13,10 +13,12 @@
 //! end on the group channel. The operator sees sizes and dates — never titles, never content,
 //! never who appears in a recording.
 //!
-//! **Who pays.** The ROOM, never the uploader: library bytes count against
-//! `server_settings.max_room_library_bytes` (per group) and the server total
-//! (`max_storage_bytes`, via `server_stats`), and stay out of `user_storage`. A teacher who
-//! records a course must not pay for the course out of a personal allowance.
+//! **Who pays.** The UPLOADER, in the storage ledger (`ledger.rs`, class `files`): every part
+//! counts toward the member's one ceiling, a Drive space's included — a Drive space is a room no
+//! room cap reaches. The room and the server are further bounds: library bytes also count against
+//! `server_settings.max_room_library_bytes` (per group) and the server total (`max_storage_bytes`,
+//! via `server_stats`). A teacher's recordings come out of the teacher's ceiling; an owner who
+//! runs courses gives that teacher a ceiling of their own (`PUT /admin/users/:id/storage`).
 //!
 //! **How long.** `server_settings.library_retention_days`, frozen into `expires_at` at upload
 //! (NULL = keep until deleted, the default).
@@ -30,9 +32,10 @@
 //! - `PUT /room-library/:room/:id` — body: the encrypted part, `Content-Length` required, at most
 //!   [`MAX_OBJECT_BYTES`]. Optional `X-Sezi-Library-Kind` (`[a-z0-9_-]{1,24}`, default `part`).
 //!   `200 {id, size, kind, created_at, expires_at}`, the same answer again for a retry by the same
-//!   uploader with the same size (nothing is re-read or re-charged). `409 id_taken` when the id
+//!   uploader with the same size (nothing is re-read or re-charged). `403 library_not_allowed`
+//!   from a plain member unless the room's `rec` policy is `all`. `409 id_taken` when the id
 //!   already names a different object. `429 {"error":"quota_exceeded","scope":"room_library" |
-//!   "server_storage"}`.
+//!   "server_storage" | "user_storage"}`.
 //! - `GET /room-library/:room/:id` — the bytes, STREAMED from the store with `Content-Length`;
 //!   `Range: bytes=N-` answers `206` with `Content-Range` (resume). `410 expired` once the object
 //!   is past its `expires_at` and not yet swept, `404 not_found` otherwise.
@@ -59,7 +62,7 @@ use crate::groups::is_group_admin;
 use crate::instrument_pack::{parse_range, RangeAsk};
 use crate::plugin_blob::gate;
 use crate::respond::{json_err, json_err_msg, no_content};
-use crate::storage::{library_key, placement_err_response, StorageClass, StorageRouter};
+use crate::storage::{library_key, placement_err_response, StorageRouter};
 use crate::utils::now_secs;
 use serde::Deserialize;
 use worker::*;
@@ -97,6 +100,10 @@ pub(crate) const LIBRARY_CAP_RANGE: RangeInclusive<i64> = 1..=i64::MAX;
 
 // ── SQL contracts (exercised against the real migrations in room_library_tests.rs) ────────
 
+/// The room's settings bag, read only for a plain member's PUT ([`member_may_upload`]). Bind:
+/// room. No row, or NULL = no settings.
+pub(crate) const ROOM_SETTINGS_SQL: &str = "SELECT settings_json FROM groups WHERE id = ? LIMIT 1";
+
 /// One object's row. Binds: room, id.
 pub(crate) const SELECT_OBJECT_SQL: &str = "SELECT uploader_id, kind, size_bytes, store_id, \
      created_at, expires_at FROM room_library_objects WHERE room_id = ? AND object_id = ? LIMIT 1";
@@ -109,6 +116,9 @@ pub(crate) const SELECT_OBJECT_SQL: &str = "SELECT uploader_id, kind, size_bytes
 /// The retention applies to a GROUP's library only: a Drive space (`drive.rs`) keeps its files
 /// until they are deleted — a drive that expires is not a drive (docs/DRIVE_PLAN.md §10.3). A room
 /// with no `groups` row reads as a group, so nothing that was kept before is kept longer now.
+///
+/// The uploader's own ledger (`ledger.rs`, ?2) is read apart (`quota::check_upload`) and held
+/// again by the row's INSERT ([`INSERT_OBJECT_SQL`]).
 pub(crate) const PUT_POLICY_SQL: &str = "SELECT \
        CASE WHEN COALESCE((SELECT kind FROM groups WHERE id = ?1), 'group') = 'group' \
          THEN s.library_retention_days END AS retention_days, \
@@ -129,12 +139,17 @@ pub(crate) const PUT_POLICY_SQL: &str = "SELECT \
 /// batch had already queued and dropped everything it held — a part nothing would ever delete,
 /// charged to a room that is gone. Inside one statement the two cannot interleave: either this
 /// INSERT commits first and the teardown takes the row with the rest, or the teardown commits
-/// first and this inserts nothing. Binds (numbered, room twice): room, id, uploader, kind, size,
-/// store, created_at, expires_at.
-pub(crate) const INSERT_OBJECT_SQL: &str = "INSERT INTO room_library_objects \
+/// first and this inserts nothing. It is also written only while the uploader's ledger has room
+/// for it (`ledger.rs`, class `files`), in the same statement: two parts racing at the ceiling
+/// cannot both land. Binds (numbered, room twice): room, id, uploader, kind, size, store,
+/// created_at, expires_at.
+pub(crate) const INSERT_OBJECT_SQL: &str = concat!(
+    "INSERT INTO room_library_objects \
        (room_id, object_id, uploader_id, kind, size_bytes, store_id, created_at, expires_at) \
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM groups WHERE id = ?1) \
-     ON CONFLICT(room_id, object_id) DO NOTHING RETURNING object_id";
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM groups WHERE id = ?1) AND ",
+    crate::ledger::fits_sql!(Files, "?3", "?5"),
+    " ON CONFLICT(room_id, object_id) DO NOTHING RETURNING object_id"
+);
 
 /// DELETE, first half: queue the blob in `storage_orphans` under the exact key
 /// `storage::library_key` writes. Binds: now, room, id.
@@ -192,6 +207,23 @@ pub(crate) fn valid_object_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether a PLAIN member (not owner or admin) may store a part in this room at all.
+///
+/// The relay cannot tell a material from a recording — both are opaque parts, and the record that
+/// says which travels end to end — but it can tell when a member has nothing legitimate to upload:
+/// a room's materials are its administrators' (Hasan, 2026-11-22), and a member records into the
+/// library only while the room's `rec` policy is `all` (`kernel/call_recording.rs`
+/// `room_rec_policy`, whose reading this is: absent, unknown or corrupt = `admins`). So under
+/// `admins` or `off` a member's part is refused; under `all` it is taken, and every reader still
+/// drops a member's MATERIAL (`kernel/library/record.rs` `author_may_add`). A first gate, not the
+/// boundary. Every app since the library refuses the same publish itself, and an app from before
+/// reads the `403` as terminal (`library/not-member`), so no client level moves.
+pub(crate) fn member_may_upload(settings_json: Option<&str>) -> bool {
+    settings_json
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .is_some_and(|v| v.get("rec").and_then(|r| r.as_str()) == Some("all"))
 }
 
 /// `X-Sezi-Library-Kind` → the stored kind. Absent or empty → `part`. Lowercase ASCII, digits,
@@ -279,6 +311,20 @@ async fn load_object(db: &D1Database, room: &str, id: &str) -> Result<Option<Obj
         .await
 }
 
+/// Whether the group (or Drive space) still exists; a read error reads as gone, which is the
+/// answer a refusal fell back to before.
+async fn room_exists(db: &D1Database, room: &str) -> bool {
+    #[derive(Deserialize)]
+    struct One {
+        #[allow(dead_code)]
+        one: i64,
+    }
+    let Ok(stmt) = db.prepare("SELECT 1 AS one FROM groups WHERE id = ? LIMIT 1").bind(&[d1_text(room)]) else {
+        return false;
+    };
+    matches!(stmt.first::<One>(None).await, Ok(Some(_)))
+}
+
 fn object_json(id: &str, row: &ObjectRow) -> serde_json::Value {
     serde_json::json!({
         "id": id,
@@ -291,8 +337,8 @@ fn object_json(id: &str, row: &ObjectRow) -> serde_json::Value {
 
 // ── Handlers ──────────────────────────────────────────────────────────────────────────────
 
-/// `PUT /room-library/:room/:id` — store one encrypted part. Any active member may upload; the
-/// bytes are charged to the room.
+/// `PUT /room-library/:room/:id` — store one encrypted part. An administrator may upload, a plain
+/// member only under `rec: all` ([`member_may_upload`]); the bytes are charged to the room.
 ///
 /// BLOB FIRST, row second — `plugin_media`'s order, for its reason: with no retention set nothing
 /// ever sweeps these rows, so a row written before a failed store PUT would be a permanent
@@ -300,7 +346,7 @@ fn object_json(id: &str, row: &ObjectRow) -> serde_json::Value {
 /// heals on the client's retry: the store overwrite is idempotent and the INSERT simply runs
 /// again.
 pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
-    let (user_id, room_id, object_id, _role) = match gate(&req, &ctx).await {
+    let (user_id, room_id, object_id, role) = match gate(&req, &ctx).await {
         Ok(t) => t,
         Err(resp) => return Ok(resp),
     };
@@ -315,15 +361,10 @@ pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
     }
     // The media upload limit (60 per 5 minutes). At 33 MiB a part that is ~2 GB per five
     // minutes per member; a client faster than that is paced by its own retry, not refused.
-    if !crate::ratelimit::check_rate_limit_env(
-        &ctx.env,
-        &format!("library:put:{user_id}"),
-        60,
-        5 * 60,
-    )
-    .await
-    {
-        return json_err(429, "rate_limited");
+    // Counted exactly in the uploader's own inbox (`crate::user_limit`).
+    let check = crate::user_limit::Check::new(format!("library:put:{user_id}"), 60, 5 * 60);
+    if let Err(resp) = crate::user_limit::admit_or_refuse(&ctx.env, &user_id, &[check]).await {
+        return Ok(resp);
     }
     let size: u64 = match header(&req, "content-length").and_then(|s| s.parse().ok()) {
         Some(n) if n > 0 && n <= MAX_OBJECT_BYTES => n,
@@ -345,7 +386,29 @@ pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
         return json_err(409, "id_taken");
     }
 
-    // Policy and quota. FAIL-CLOSED on a read error, unlike `quota::check_upload`: this read also
+    // Who may add to the library at all (`member_may_upload`): an administrator always, a plain
+    // member only under `rec: all`. After the idempotency answer, so a part stored before the
+    // policy closed still answers its retry. Fail-closed on a read error, like the policy below.
+    if !is_group_admin(&role) {
+        #[derive(Deserialize)]
+        struct Settings {
+            settings_json: Option<String>,
+        }
+        let settings: Option<Settings> = match db
+            .prepare(ROOM_SETTINGS_SQL)
+            .bind(&[d1_text(&room_id)])?
+            .first(None)
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return json_err(503, "settings_unavailable"),
+        };
+        if !member_may_upload(settings.and_then(|s| s.settings_json).as_deref()) {
+            return json_err(403, "library_not_allowed");
+        }
+    }
+
+    // Policy and the room and server caps. FAIL-CLOSED on a read error, unlike `quota::check_upload`: this read also
     // decides the retention, and an object stored without the expiry its server promised would
     // be kept forever with nothing to say so. The INSERT below needs the same database anyway.
     #[derive(Deserialize)]
@@ -375,6 +438,12 @@ pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
             return Ok(resp.with_status(429));
         }
     }
+    // The uploader's ledger (`ledger.rs`, class `files`), before the body is read. The INSERT
+    // below holds it again, atomically.
+    let door = crate::ledger::Door::Library;
+    if let Some(refusal) = crate::ledger::refusal(&db, &user_id, door.class(), size as i64).await {
+        return refusal.response();
+    }
 
     let bytes = req.bytes().await?;
     // The declared length is what the idempotency check above compares and the quota charged;
@@ -384,7 +453,7 @@ pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
     }
     let store_id = match router
         .put_new(
-            StorageClass::Library,
+            crate::ledger::Charge::Member(door),
             &library_key(&room_id, &object_id),
             bytes,
             "application/octet-stream",
@@ -431,20 +500,27 @@ pub async fn put_object(mut req: Request, ctx: RouteContext<()>) -> Result<Respo
                 Response::from_json(&object_json(&object_id, &winner))
             }
             Some(_) => json_err(409, "id_taken"),
-            // No row and none written: the group was deleted while the body was in flight. The
-            // blob just stored has nothing to name it, so it goes straight to the tombstones.
+            // No row and none written: the group was deleted while the body was in flight, or the
+            // uploader's ledger had no more room (an upload racing this one took it). The blob
+            // just stored has nothing to name it, so it goes straight to the tombstones.
             None => {
                 crate::storage::maint::insert_orphans(
                     &db,
                     &[(row.store_id.clone(), library_key(&room_id, &object_id), row.size_bytes)],
                 )
                 .await;
-                json_err(403, "not_member")
+                if room_exists(&db, &room_id).await {
+                    crate::ledger::refused(&db, &row.uploader_id, door.class(), row.size_bytes)
+                        .await
+                        .response()
+                } else {
+                    json_err(403, "not_member")
+                }
             }
         };
     }
-    // Charged to the ROOM: the server total moves, `user_storage` does not. Best-effort; the
-    // daily reconcile repairs any drift from the table itself.
+    // The uploader's charge is the row itself (`ledger.rs`); the server total moves too,
+    // `user_storage` does not. Best-effort; the daily reconcile repairs any drift from the table.
     crate::usage::library_added(&db, row.size_bytes).await;
     crate::usage::count_bump(&db, "upload_bytes", row.size_bytes).await;
     crate::usage::count_bump(&db, "upload_count", 1).await;

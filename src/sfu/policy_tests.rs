@@ -115,5 +115,5 @@ fn opening_sessions_is_braked_per_member_and_leaves_room_for_a_bad_network() {
     // A join, an ICE restart that never connects and a new side, a few times over: a member on
     // a bad network still gets in.
     const { assert!(SESSIONS_PER_WINDOW >= 10 && SESSION_WINDOW_SECS <= 600) };
-    const { assert!(MAX_SESSIONS_PER_DAY as usize >= SESSIONS_PER_WINDOW * 4) };
+    const { assert!(MAX_SESSIONS_PER_DAY as u64 >= SESSIONS_PER_WINDOW * 4) };
 }

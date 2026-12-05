@@ -18,6 +18,13 @@
 //!   encrypted, so leaking it costs money and reveals no message content.
 //! - Read chain lives in `turn.rs`: per key, **env FIRST, D1 second**, so an owner who prefers env
 //!   secrets keeps today's path and the app cannot override it.
+//!
+//! **The owner's own TURN server** (2026-12-05, `turn_own.rs`), added to the same body: `turn_mode`
+//! (`cloudflare` | `own` | `off`), `turn_own_urls` (the addresses, a list) and `turn_own_secret`
+//! (coturn's `static-auth-secret`, WRITE-ONLY like the token). Same conventions per field; an app
+//! from before sends only the Cloudflare pair and nothing it did changes. The response adds
+//! `turn_mode` (the source in force); the addresses are on `/admin/stats` — they are handed to
+//! every member inside each credential, so they are not a secret.
 
 use crate::auth::middleware::{require_active_auth, require_owner};
 use crate::d1util::{d1_int, d1_text};
@@ -33,6 +40,31 @@ struct TurnConfigBody {
     /// fall back to direct/STUN; non-empty → set.
     turn_key_id: Option<String>,
     turn_api_token: Option<String>,
+    /// `cloudflare` | `own` | `off`; `""` clears the choice, and the configured pair decides again.
+    turn_mode: Option<String>,
+    /// The own server's addresses; `[]` clears them.
+    turn_own_urls: Option<Vec<String>>,
+    /// The own server's shared secret; `""` clears it. Never returned.
+    turn_own_secret: Option<String>,
+}
+
+impl TurnConfigBody {
+    fn is_empty(&self) -> bool {
+        self.turn_key_id.is_none()
+            && self.turn_api_token.is_none()
+            && self.turn_mode.is_none()
+            && self.turn_own_urls.is_none()
+            && self.turn_own_secret.is_none()
+    }
+}
+
+/// The addresses as they are stored (one per line), or `""` for an empty list (clear); `None`
+/// when one of them is not a TURN address.
+fn urls_value(urls: &[String]) -> Option<String> {
+    if urls.iter().all(|u| u.trim().is_empty()) {
+        return Some(String::new());
+    }
+    crate::turn_own::parse_urls(&urls.join("\n")).map(|list| list.join("\n"))
 }
 
 /// Key-id validation. A CF TURN key id is a 32-character hex string; the bound is deliberately
@@ -61,9 +93,27 @@ pub async fn set_turn_config(mut req: Request, ctx: RouteContext<()>) -> Result<
     }
 
     let body: TurnConfigBody = req.json().await.unwrap_or_default();
-    if body.turn_key_id.is_none() && body.turn_api_token.is_none() {
+    if body.is_empty() {
         return json_err(400, "bad_request");
     }
+    if let Some(m) = body.turn_mode.as_deref() {
+        if !m.trim().is_empty() && crate::turn_own::TurnMode::parse(m).is_none() {
+            return json_err(400, "bad_turn_mode");
+        }
+    }
+    if let Some(s) = body.turn_own_secret.as_deref() {
+        let t = s.trim();
+        if !t.is_empty() && !crate::turn_own::secret_ok(t) {
+            return json_err(400, "bad_turn_secret");
+        }
+    }
+    let urls = match body.turn_own_urls.as_deref() {
+        None => None,
+        Some(list) => match urls_value(list) {
+            Some(v) => Some(v),
+            None => return json_err(400, "bad_turn_url"),
+        },
+    };
     // Validate only non-empty values — "" (clear) is always accepted.
     if let Some(v) = body.turn_key_id.as_deref() {
         let t = v.trim();
@@ -81,12 +131,17 @@ pub async fn set_turn_config(mut req: Request, ctx: RouteContext<()>) -> Result<
     let db = ctx.env.d1("DB")?;
     apply(&db, "turn_key_id", body.turn_key_id).await?;
     apply(&db, "turn_api_token", body.turn_api_token).await?;
+    apply(&db, "turn_mode", body.turn_mode).await?;
+    apply(&db, "turn_own_urls", urls).await?;
+    apply(&db, "turn_own_secret", body.turn_own_secret).await?;
 
-    // WRITE-ONLY response: never the values, only whether a credential can now be issued. Note it
-    // reports on the resolved chain, so an owner who has the pair in env secrets sees `true` even
-    // after clearing the D1 rows — which is correct, because env wins.
+    // WRITE-ONLY response: never the values, only whether a credential can now be issued and from
+    // which source. Note it reports on the resolved chain, so an owner who has the pair in env
+    // secrets sees `true` even after clearing the D1 rows — which is correct, because env wins.
+    let status = crate::turn::status(&ctx.env).await;
     Response::from_json(&serde_json::json!({
-        "turn_configured": crate::turn::is_configured(&ctx.env).await,
+        "turn_configured": status.configured,
+        "turn_mode": status.mode,
     }))
 }
 
@@ -133,6 +188,26 @@ mod tests {
         assert!(api_token_ok(
             "abcdef0123456789_-ABCDEF0123456789abcdef0123456789"
         ));
+    }
+
+    /// The own server's addresses are stored one per line, an empty list clears them, and a list
+    /// with one address that is not TURN is refused whole.
+    #[test]
+    fn the_own_addresses_are_stored_whole_or_refused() {
+        let ok = urls_value(&["turn:t.example:3478?transport=udp".into(), "turns:t.example:5349".into()]);
+        assert_eq!(ok.as_deref(), Some("turn:t.example:3478?transport=udp\nturns:t.example:5349"));
+        assert_eq!(urls_value(&[]).as_deref(), Some(""));
+        assert_eq!(urls_value(&["  ".into()]).as_deref(), Some(""));
+        assert_eq!(urls_value(&["turn:t:3478".into(), "http://t".into()]), None);
+    }
+
+    /// An app from before sends only the Cloudflare pair; a body naming nothing is refused.
+    #[test]
+    fn a_body_naming_nothing_is_empty() {
+        let b: TurnConfigBody = serde_json::from_str("{}").unwrap();
+        assert!(b.is_empty());
+        let b: TurnConfigBody = serde_json::from_str(r#"{"turn_mode":"own"}"#).unwrap();
+        assert!(!b.is_empty());
     }
 
     #[test]

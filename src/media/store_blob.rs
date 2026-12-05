@@ -8,13 +8,27 @@ use crate::utils::now_secs;
 use uuid::Uuid;
 use worker::*;
 
-/// Store `bytes` as a new blob uploaded by `uploader`, readable as `scope` says (`("peer",
-/// user)`, `("room", group)`, or `None` = the uploader alone). `Ok(Ok(id))`, or `Ok(Err(answer))`
-/// with the placement refusal to hand on (all stores full, all failing).
+/// The meta row, written only while the uploader's ledger has room for it (`ledger.rs`, class
+/// `chat`): the check and the charge are one statement, so two uploads racing at the ceiling
+/// cannot both land. Binds: blob_id, uploader, size, created_at, expires_at, content_type,
+/// scope_kind, scope_id.
+pub(crate) const INSERT_MEDIA_SQL: &str = concat!(
+    "INSERT INTO media_objects (blob_id, uploader_id, size_bytes, created_at, expires_at, content_type, scope_kind, scope_id) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ",
+    crate::ledger::fits_sql!(Chat, "?2", "?3"),
+    " RETURNING blob_id"
+);
+
+/// Store `bytes` as a new blob uploaded by `uploader` through `door` (a member's attachment or a
+/// bot's document, both class `chat`), readable as `scope` says (`("peer", user)`, `("room",
+/// group)`, or `None` = the uploader alone). `Ok(Ok(id))`, or `Ok(Err(answer))` with the refusal to
+/// hand on: the uploader's ledger full (`429`), all stores full or failing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_media_blob(
     env: &Env,
     db: &D1Database,
     router: &crate::storage::StorageRouter,
+    door: crate::ledger::Door,
     uploader: &str,
     scope: Option<(&str, &str)>,
     bytes: Vec<u8>,
@@ -28,28 +42,35 @@ pub(crate) async fn store_media_blob(
     let retention_days = crate::server::handlers::fetch_retention_days(env).await as u64;
     // The D1 meta BEFORE the store PUT: if the PUT then fails, the row is undone below (or swept
     // at expiry); PUT-then-INSERT with a failing INSERT would leave a blob cleanup never sees.
-    db.prepare(
-        "INSERT INTO media_objects (blob_id, uploader_id, size_bytes, created_at, expires_at, content_type, scope_kind, scope_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&[
-        d1_text(&id),
-        d1_text(uploader),
-        d1_int(size),
-        d1_int(now as i64),
-        d1_int((now + retention_days * 24 * 3600) as i64),
-        d1_text(content_type),
-        d1_opt_text(scope.map(|s| s.0)),
-        d1_opt_text(scope.map(|s| s.1)),
-    ])?
-    .run()
-    .await?;
+    let inserted = db
+        .prepare(INSERT_MEDIA_SQL)
+        .bind(&[
+            d1_text(&id),
+            d1_text(uploader),
+            d1_int(size),
+            d1_int(now as i64),
+            d1_int((now + retention_days * 24 * 3600) as i64),
+            d1_text(content_type),
+            d1_opt_text(scope.map(|s| s.0)),
+            d1_opt_text(scope.map(|s| s.1)),
+        ])?
+        .all()
+        .await?
+        .results::<serde_json::Value>()
+        .map(|r| !r.is_empty())
+        .unwrap_or(false);
+    if !inserted {
+        // The ledger refused the row: say which ceiling (a read after the fact, for the words
+        // only — the refusal itself was the INSERT's).
+        let refusal = crate::ledger::refused(db, uploader, door.class(), size).await;
+        return Ok(Err(refusal.response()?));
+    }
     // The row is the counters' truth (the daily reconcile recomputes from it); best-effort.
     crate::usage::media_added(db, uploader, size).await;
     crate::usage::count_bump(db, "upload_bytes", size).await;
     crate::usage::count_bump(db, "upload_count", 1).await;
     let store_id = match router
-        .put_new(crate::storage::StorageClass::Media, &crate::storage::media_key(&id), bytes, content_type)
+        .put_new(crate::ledger::Charge::Member(door), &crate::storage::media_key(&id), bytes, content_type)
         .await
     {
         Ok(sid) => sid,

@@ -73,13 +73,15 @@ pub(crate) async fn send_document(
     // the store keeps and the counters count. A 4xx, as every answer that is the program's to
     // act on (`api_input::is_program_answer`): a 5xx reads as the relay failing, and a client
     // retrying it would only meet the same full store.
-    if crate::quota::check_upload(db, &bot.bot_id, ciphertext.len() as i64).await.is_some() {
+    let door = crate::ledger::Door::BotDocument;
+    if crate::quota::check_upload(db, &bot.bot_id, door.class(), ciphertext.len() as i64).await.is_some() {
         return bot_err(413, "quota-exceeded");
     }
     let media_id = match crate::media::store_blob::store_media_blob(
         env,
         db,
         &router,
+        door,
         &bot.bot_id,
         Some(("peer", &to)),
         ciphertext,
